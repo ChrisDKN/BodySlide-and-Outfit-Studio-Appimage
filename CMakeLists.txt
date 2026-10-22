@@ -340,6 +340,8 @@ set(BSOS_COMMON_SOURCES
 	src/components/Anim.cpp
 	src/components/Automorph.cpp
 	src/components/ClippingFixer.cpp
+	src/components/MaskOps.cpp
+	src/components/MeshAnalysis.cpp
 	src/components/DiffData.cpp
 	src/components/Mesh.cpp
 	src/components/NormalGenLayers.cpp
@@ -365,6 +367,7 @@ set(BSOS_COMMON_SOURCES
 	src/render/GLHDRiEnvironment.cpp
 	src/render/GLMaterial.cpp
 	src/render/GLOffscreenBuffer.cpp
+	src/render/MeshBuffers.cpp
 	src/render/GLShader.cpp
 	src/render/GLSurface.cpp
 	src/ui/wxStateButton.cpp
@@ -378,6 +381,7 @@ set(BSOS_COMMON_SOURCES
 	src/utils/GameUtil.cpp
 	src/utils/StackTrace.cpp
 	src/utils/StringStuff.cpp
+	src/utils/MainThreadDispatcher.cpp
 	src/utils/WxBuildConfigCheck.cpp
 )
 
@@ -385,18 +389,25 @@ set(BSOS_OUTFIT_STUDIO_SOURCES
 	${BSOS_COMMON_SOURCES}
 	src/components/RefTemplates.cpp
 	src/components/Automation.cpp
+	src/components/AutomationJson.cpp
 	src/components/TweakBrush.cpp
+	src/components/ArchiveIndex.cpp
 	src/components/UndoHistory.cpp
 	src/components/WeightNorm.cpp
+	src/components/MaskTransfer.cpp
+	src/components/ClothData.cpp
 	src/files/FBXWrangler.cpp
 	src/files/MaskFile.cpp
 	src/files/ObjFile.cpp
 	src/files/SFMaterialDatabase.cpp
 	src/files/SFMaterialFile.cpp
 	src/files/SFMaterialGraph.cpp
+	src/files/SFLayeredMaterial.cpp
+	src/files/SFMaterialResolver.cpp
 	src/files/SFResourceHash.cpp
 	src/files/SFMorphFile.cpp
 	src/ui/wxBrushSettingsPopup.cpp
+	src/ui/ArchiveBrowser.cpp
 	src/ui/WeightCopyDialog.cpp
 	src/ui/wxSliderPanel.cpp
 	src/program/EditUV.cpp
@@ -404,10 +415,14 @@ set(BSOS_OUTFIT_STUDIO_SOURCES
 	src/program/ObjImportDialog.cpp
 	src/program/OutfitProject.cpp
 	src/program/OutfitStudio.cpp
+	src/program/ProjectHost.cpp
+	src/program/ProjectOperations.cpp
+	src/program/BrushStrokeController.cpp
+	src/program/BadBonesDialog.cpp
 	src/program/ShapeProperties.cpp
 	src/program/ConvertBodyReferenceDialog.cpp
 	src/program/AutomationDialog.cpp
-	src/program/AutomationDialogExecute.cpp
+	src/program/AutomationRunner.cpp
 	src/program/SliderDataDialog.cpp
 	src/program/SliderDataImportDialog.cpp
 	src/program/AddProjectDialog.cpp
@@ -422,6 +437,8 @@ set(BSOS_BODYSLIDE_SOURCES
 	src/files/SFMaterialDatabase.cpp
 	src/files/SFMaterialFile.cpp
 	src/files/SFMaterialGraph.cpp
+	src/files/SFLayeredMaterial.cpp
+	src/files/SFMaterialResolver.cpp
 	src/files/SFResourceHash.cpp
 	src/files/SFMorphFile.cpp
 	src/files/wxDDSImage.cpp
@@ -478,28 +495,106 @@ if(BSOS_BUILD_TESTS)
 	enable_testing()
 
 	add_executable(BSOSTests
+		tests/AnimTest.cpp
+		tests/ClothDataTest.cpp
+		tests/ArchiveIndexTest.cpp
+		tests/AutomationJsonTest.cpp
+		tests/ArchiveTest.cpp
 		tests/HkxFileTest.cpp
+		tests/MainThreadDispatcherTest.cpp
+		tests/MaskTransferTest.cpp
+		tests/MeshAnalysisTest.cpp
+		tests/OutfitProjectTest.cpp
 		tests/SFMaterialDatabaseTest.cpp
+		tests/SFLayeredMaterialTest.cpp
 		tests/SFMaterialFileTest.cpp
 		tests/SFMorphFileTest.cpp
 		tests/SFResourceHashTest.cpp
+		tests/StarfieldDataTest.cpp
+		tests/StarfieldSpaceTest.cpp
+		src/components/ArchiveIndex.cpp
+		src/components/Automation.cpp
+		src/components/AutomationJson.cpp
+		src/components/ClippingFixer.cpp
+		src/components/ClothData.cpp
+		src/components/MaskTransfer.cpp
+		src/components/MeshAnalysis.cpp
+		src/components/Anim.cpp
+		src/components/Automorph.cpp
+		src/components/DiffData.cpp
+		src/components/MaskOps.cpp
+		src/components/Mesh.cpp
+		src/components/NormalGenLayers.cpp
+		src/components/SliderData.cpp
+		src/components/SliderSet.cpp
+		src/components/WeightNorm.cpp
+		src/files/MaterialFile.cpp
+		src/files/ObjFile.cpp
+		src/files/TriFile.cpp
+		src/program/OutfitProject.cpp
+		src/program/ProjectHost.cpp
+		src/program/ProjectOperations.cpp
+		src/program/BrushStrokeController.cpp
+		src/components/TweakBrush.cpp
+		src/components/PoseData.cpp
+		src/components/PoseDataJson.cpp
+		src/components/PoseDataYaml.cpp
+		src/components/UndoHistory.cpp
+		src/utils/ProjectUtil.cpp
 		src/files/HkxFile.cpp
+		src/files/GameDataStream.cpp
 		src/files/SFMaterialDatabase.cpp
 		src/files/SFMaterialFile.cpp
 		src/files/SFMaterialGraph.cpp
+		src/files/SFLayeredMaterial.cpp
+		src/files/SFMaterialResolver.cpp
 		src/files/SFMorphFile.cpp
 		src/files/SFResourceHash.cpp
+		src/utils/AABBTree.cpp
+		src/utils/ConfigurationManager.cpp
+		src/utils/FileSearchUtil.cpp
 		src/utils/PlatformUtil.cpp
+		src/utils/MainThreadDispatcher.cpp
 		src/utils/StringStuff.cpp
+		lib/FSEngine/FSBSA.cpp
+		lib/FSEngine/FSEngine.cpp
+		lib/FSEngine/FSManager.cpp
+		lib/LZ4F/lz4.c
+		lib/LZ4F/lz4frame.c
+		lib/LZ4F/lz4hc.c
+		lib/LZ4F/xxhash.c
+		lib/nifly/src/Animation.cpp
+		lib/nifly/src/BasicTypes.cpp
+		lib/nifly/src/bhk.cpp
+		lib/nifly/src/ExtraData.cpp
+		lib/nifly/src/Factory.cpp
+		lib/nifly/src/Geometry.cpp
+		lib/nifly/src/NifFile.cpp
+		lib/nifly/src/NifUtil.cpp
+		lib/nifly/src/Nodes.cpp
+		lib/nifly/src/Object3d.cpp
+		lib/nifly/src/Objects.cpp
+		lib/nifly/src/Particles.cpp
+		lib/nifly/src/Shaders.cpp
+		lib/nifly/src/Skin.cpp
+		lib/TinyXML-2/tinyxml2.cpp
 	)
 	target_include_directories(BSOSTests PRIVATE
 		${CMAKE_CURRENT_SOURCE_DIR}/src
+		${CMAKE_CURRENT_SOURCE_DIR}/lib
+		${CMAKE_CURRENT_SOURCE_DIR}/lib/gli
+		${CMAKE_CURRENT_SOURCE_DIR}/lib/fkYAML/include
 		${CMAKE_CURRENT_SOURCE_DIR}/lib/nlohmannjson/include
 		${CMAKE_CURRENT_SOURCE_DIR}/lib/nifly/include
 		${CMAKE_CURRENT_SOURCE_DIR}/lib/nifly/external
+		${CMAKE_CURRENT_SOURCE_DIR}/lib/TinyXML-2
 	)
-	target_compile_definitions(BSOSTests PRIVATE ${BSOS_PLATFORM_DEFINITIONS})
-	target_link_libraries(BSOSTests PRIVATE Catch2::Catch2WithMain)
+	target_compile_definitions(BSOSTests PRIVATE
+		${BSOS_PLATFORM_DEFINITIONS}
+		BSOS_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data"
+	)
+	# The archive reader (FSBSA) is built on wxWidgets' file and zlib streams
+	target_link_libraries(BSOSTests PRIVATE Catch2::Catch2WithMain ${BSOS_WX_LIBRARIES} Threads::Threads)
 	set_target_properties(BSOSTests PROPERTIES CXX_EXTENSIONS OFF)
 	if(MSVC AND BSOS_TEST_MSVC_RUNTIME_LIBRARY)
 		set_property(TARGET BSOSTests PROPERTY MSVC_RUNTIME_LIBRARY "${BSOS_TEST_MSVC_RUNTIME_LIBRARY}")
@@ -514,7 +609,7 @@ if(BSOS_BUILD_TESTS)
 	catch_discover_tests(BSOSTests
 		WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
 		PROPERTIES
-			SKIP_REGULAR_EXPRESSION "SF_MATERIAL_CDB_FIXTURE is not set"
+			SKIP_RETURN_CODE 4
 	)
 endif()
 

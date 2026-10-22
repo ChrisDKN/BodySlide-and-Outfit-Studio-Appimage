@@ -4,6 +4,7 @@ See the included LICENSE file
 */
 
 #include "GLSurface.h"
+#include "GLOffscreenBuffer.h"
 #include "../utils/ConfigurationManager.h"
 #include "../utils/Log.h"
 
@@ -285,6 +286,66 @@ void GLSurface::SetView(const char type) {
 	else if (type == 'R') {
 		camPos = Vector3(0.0f, -5.0f, -15.0f);
 		camRot = Vector3(0.0f, 90.0f, 0.0f);
+	}
+}
+
+bool GLSurface::SetViewPreset(const std::string& name) {
+	// Pitch and yaw in degrees, the same turntable angles the mouse changes
+	static const std::pair<const char*, Vector3> presets[] = {
+		{"front", Vector3(0.0f, 0.0f, 0.0f)},
+		{"back", Vector3(0.0f, 180.0f, 0.0f)},
+		{"left", Vector3(0.0f, -90.0f, 0.0f)},
+		{"right", Vector3(0.0f, 90.0f, 0.0f)},
+		{"top", Vector3(90.0f, 0.0f, 0.0f)},
+		{"bottom", Vector3(-90.0f, 0.0f, 0.0f)},
+	};
+
+	for (auto& preset : presets) {
+		if (name == preset.first) {
+			camRot = preset.second;
+			return true;
+		}
+	}
+
+	return false;
+}
+
+void GLSurface::FrameModelPoints(const std::vector<Vector3>& points, float margin) {
+	if (points.empty())
+		return;
+
+	Vector3 minPoint = points.front();
+	Vector3 maxPoint = points.front();
+	for (auto& p : points) {
+		minPoint.x = std::min(minPoint.x, p.x);
+		minPoint.y = std::min(minPoint.y, p.y);
+		minPoint.z = std::min(minPoint.z, p.z);
+		maxPoint.x = std::max(maxPoint.x, p.x);
+		maxPoint.y = std::max(maxPoint.y, p.y);
+		maxPoint.z = std::max(maxPoint.z, p.z);
+	}
+
+	Vector3 center = (minPoint + maxPoint) * 0.5f;
+	float radius = 0.0f;
+	for (auto& p : points)
+		radius = std::max(radius, (p - center).length());
+	radius = std::max(radius, 0.01f) * margin;
+
+	// The camera turns around the point the offset moves to the origin
+	camOffset = center * -1.0f;
+	camRotOffset.Zero();
+
+	if (perspective) {
+		// Fit the bounding sphere into the narrower of the two fields of view
+		const float aspect = static_cast<float>(vpW) / static_cast<float>(vpH);
+		const float halfVertical = glm::radians(mFov) * 0.5f;
+		const float halfHorizontal = std::atan(std::tan(halfVertical) * aspect);
+		const float halfAngle = std::min(halfVertical, halfHorizontal);
+		camPos = Vector3(0.0f, 0.0f, -radius / std::sin(halfAngle));
+	}
+	else {
+		// The orthographic view is half as high as the camera is far from the center
+		camPos = Vector3(0.0f, 0.0f, -2.0f * radius + center.z);
 	}
 }
 
@@ -851,7 +912,55 @@ void GLSurface::RenderOneFrame() {
 	PerformanceTimer timing("OpenGL frame");
 	canvas->SetCurrent(*context);
 	timing.Mark("make current");
+	RenderScene();
+	timing.Mark("draw submission");
+	canvas->SwapBuffers();
+	timing.Mark("swap buffers");
+}
 
+bool GLSurface::RenderToImage(uint32_t width, uint32_t height, std::vector<uint8_t>& outRGBA, int samples) {
+	if (!canvas || width == 0 || height == 0 || !SetContext())
+		return false;
+
+	// The projection follows the viewport size, so render with the image's aspect ratio
+	const uint32_t savedW = vpW;
+	const uint32_t savedH = vpH;
+	vpW = width;
+	vpH = height;
+
+	bool rendered = false;
+	{
+		GLOffScreenBuffer buffer(this, static_cast<int>(width), static_cast<int>(height), 1, std::vector<GLuint>(), samples);
+		buffer.Start();
+
+		// Sizes or sample counts the driver can't do leave the framebuffer incomplete
+		if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+			RenderScene();
+			buffer.Resolve();
+
+			std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4);
+			glPixelStorei(GL_PACK_ALIGNMENT, 1);
+			glReadPixels(0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height), GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+
+			// OpenGL rows start at the bottom
+			const size_t rowSize = static_cast<size_t>(width) * 4;
+			outRGBA.resize(pixels.size());
+			for (uint32_t y = 0; y < height; y++)
+				std::copy_n(pixels.data() + (height - 1 - y) * rowSize, rowSize, outRGBA.data() + y * rowSize);
+			rendered = true;
+		}
+
+		buffer.End();
+	}
+
+	vpW = savedW;
+	vpH = savedH;
+	UpdateProjection();
+	glViewport(0, 0, static_cast<GLsizei>(vpW * canvas->GetContentScaleFactor()), static_cast<GLsizei>(vpH * canvas->GetContentScaleFactor()));
+	return rendered;
+}
+
+void GLSurface::RenderScene() {
 	glClearColor(colorBackground.x, colorBackground.y, colorBackground.z, 1.0f);
 	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
@@ -904,11 +1013,6 @@ void GLSurface::RenderOneFrame() {
 			RenderMesh(o);
 		}
 	}
-
-	timing.Mark("draw submission");
-	canvas->SwapBuffers();
-	timing.Mark("swap buffers");
-	return;
 }
 
 void GLSurface::RenderMesh(Mesh* m) {
@@ -1038,13 +1142,27 @@ void GLSurface::RenderMesh(Mesh* m) {
 			glEnableVertexAttribArray(6);
 			glVertexAttribPointer(6, 2, GL_FLOAT, GL_FALSE, 0, (GLvoid*)0); // Texture Coordinates
 
-			m->material->BindTextures(largestAF,
-									  wantsEnvironment,
-									  m->glowmap,
-									  m->backlightMap,
-									  m->rimlight || m->softlight,
-									  useDynamicCubemap ? hdri.GetCubemapID() : 0,
-									  m->pbr);
+			if (m->sfLayered && m->sfRenderData) {
+				// Without its own buffer the second UV channel stands in as the first
+				shader.SetUniform("bUV2", m->texcoord2 ? 1 : 0);
+				if (m->texcoord2) {
+					glBindBuffer(GL_ARRAY_BUFFER, m->vbo[9]);
+					glEnableVertexAttribArray(9);
+					glVertexAttribPointer(9, 2, GL_FLOAT, GL_FALSE, 0, (GLvoid*)0); // Second texture coordinates
+				}
+
+				shader.SetSFMaterial(*m->sfRenderData, m->material->GetSRGBMask(), m->material->GetSignedMask());
+				m->material->BindSFTextures(largestAF, useDynamicCubemap ? hdri.GetCubemapID() : 0);
+			}
+			else {
+				m->material->BindTextures(largestAF,
+										  wantsEnvironment,
+										  m->glowmap,
+										  m->backlightMap,
+										  m->rimlight || m->softlight,
+										  useDynamicCubemap ? hdri.GetCubemapID() : 0,
+										  m->pbr);
+			}
 		}
 
 		if (m->mask) {
@@ -1102,8 +1220,10 @@ void GLSurface::RenderMesh(Mesh* m) {
 			}
 		}
 
-		if (useTexture)
+		if (useTexture) {
 			glDisableVertexAttribArray(6);
+			glDisableVertexAttribArray(9);
+		}
 
 		glDisableVertexAttribArray(5);
 		glDisableVertexAttribArray(4);
@@ -1290,24 +1410,39 @@ void GLSurface::UpdateShaders(Mesh* m) {
 		// slot 4 was found - a missing cubemap costs the reflection, not the glossiness.
 		// A True PBR shape is never one: slot 5 holds its RMAOS map, which the classifier would read
 		// as a Complex Material mask given the chance.
-		m->complexMaterial = m->cubemap && !m->pbr && m->material->IsComplexMaterial(5);
-		m->cubemapMaxLod = static_cast<float>(std::min(m->material->GetTexMaxMipLevel(4), 7));
+		if (m->sfLayered) {
+			// A Starfield material's textures sit wherever its layers put them, so none of the slot
+			// based verdicts below mean anything for it. It never has a cubemap of its own and always
+			// reflects the one generated from the HDRi.
+			m->complexMaterial = false;
+			m->cubemapMaxLod = 0.0f;
+			m->dynamicCubemap = true;
+			m->cubemapTint = Vector3(1.0f, 1.0f, 1.0f);
 
-		// A 1x1 cubemap is a placeholder asking for a dynamic one rather than a reflection, and a
-		// cubemap that isn't there leaves a shape that wanted an environment with nothing to reflect
-		// at all - which is every True PBR shape, since those leave slot 4 empty on purpose. Both are
-		// cases an HDRi can stand in for; a cubemap the author actually authored is not.
-		const int cubemapSize = m->material->GetCubemapSize(4);
-		m->dynamicCubemap = m->WantsEnvironment() && (cubemapSize == 1 || !m->material->HasTexture(4));
-		m->cubemapTint = m->material->GetCubemapF0Color(4);
+			// A material whose every slot came out empty has nothing to show for its textures
+			shader.ShowTexture(bTextured && m->textured && m->sfRenderData && m->sfRenderData->HasAnyTexture());
+		}
+		else {
+			m->complexMaterial = m->cubemap && !m->pbr && m->material->IsComplexMaterial(5);
+			m->cubemapMaxLod = static_cast<float>(std::min(m->material->GetTexMaxMipLevel(4), 7));
 
-		// Without a diffuse there's nothing to sample, so such meshes are shaded with their mesh color instead.
-		shader.ShowTexture(bTextured && m->textured && m->material->HasTexture(0));
+			// A 1x1 cubemap is a placeholder asking for a dynamic one rather than a reflection, and a
+			// cubemap that isn't there leaves a shape that wanted an environment with nothing to reflect
+			// at all - which is every True PBR shape, since those leave slot 4 empty on purpose. Both are
+			// cases an HDRi can stand in for; a cubemap the author actually authored is not.
+			const int cubemapSize = m->material->GetCubemapSize(4);
+			m->dynamicCubemap = m->WantsEnvironment() && (cubemapSize == 1 || !m->material->HasTexture(4));
+			m->cubemapTint = m->material->GetCubemapF0Color(4);
+
+			// Without a diffuse there's nothing to sample, so such meshes are shaded with their mesh color instead.
+			shader.ShowTexture(bTextured && m->textured && m->material->HasTexture(0));
+		}
 		shader.ShowLighting(bLighting);
 		shader.ShowMask(bMaskVisible && m->mask);
 		shader.ShowWeight(bWeightColors && m->weight);
-		shader.ShowVertexColors(bVertexColors && m->vcolors && m->vertexColors);
-		shader.ShowVertexAlpha(bVertexColors && m->valpha && m->vertexColors && m->vertexAlpha);
+		const bool showColors = m->vertexColors || m->overrideVertexColors;
+		shader.ShowVertexColors(bVertexColors && m->vcolors && showColors);
+		shader.ShowVertexAlpha(bVertexColors && m->valpha && showColors && m->vertexAlpha);
 		shader.SetProperties(m->prop);
 	}
 }
@@ -1318,233 +1453,9 @@ Mesh* GLSurface::ReloadMeshFromNif(NifFile* nif, std::string shapeName) {
 }
 
 Mesh* GLSurface::AddMeshFromNif(NifFile* nif, const std::string& shapeName, Vector3* color) {
-	auto shape = nif->FindBlockByName<NiShape>(shapeName);
-	if (!shape)
+	Mesh* m = Mesh::CreateFromShape(nif, shapeName).release();
+	if (!m)
 		return nullptr;
-
-	std::vector<Vector3> nifVerts;
-	nif->GetVertsForShape(shape, nifVerts);
-
-	std::vector<Triangle> nifTris;
-	shape->GetTriangles(nifTris);
-
-	const std::vector<Vector3>* nifNorms = nif->GetNormalsForShape(shape);
-	const std::vector<Vector2>* nifUvs = nif->GetUvsForShape(shape);
-
-	Mesh* m = new Mesh();
-
-	if (!shape->IsSkinned()) {
-		// Calculate transform from shape's CS to global CS
-		MatTransform ttg = shape->GetTransformToParent();
-		NiNode* parent = nif->GetParentNode(shape);
-		while (parent) {
-			ttg = parent->GetTransformToParent().ComposeTransforms(ttg);
-			parent = nif->GetParentNode(parent);
-		}
-
-		m->SetXformMeshToModel(Mesh::xformNifToMesh.ComposeTransforms(ttg.ComposeTransforms(Mesh::xformMeshToNif)));
-	}
-	else {
-		// Skinned meshes
-		MatTransform xformGlobalToSkin;
-		if (nif->CalcShapeTransformGlobalToSkin(shape, xformGlobalToSkin)) {
-			m->SetXformModelToMesh(Mesh::xformNifToMesh.ComposeTransforms(xformGlobalToSkin.ComposeTransforms(Mesh::xformMeshToNif)));
-		}
-	}
-
-	NiShader* shader = nif->GetShader(shape);
-	m->hasShader = shader != nullptr;
-	m->bHelperShape = !shader || (shape->flags & 1) != 0;
-	if (shader) {
-		m->doublesided = shader->IsDoubleSided();
-		m->modelSpace = shader->IsModelSpace();
-		m->emissive = shader->IsEmissive();
-		m->specular = shader->HasSpecular();
-		m->vertexColors = shader->HasVertexColors();
-		m->vertexAlpha = shader->HasVertexAlpha();
-		m->glowmap = shader->HasGlowmap();
-		m->greyscaleColor = shader->HasGreyscaleColor();
-		m->cubemap = shader->HasEnvironmentMapping();
-
-		if (nif->GetHeader().GetVersion().Stream() < 130) {
-			m->backlight = shader->HasBacklight();
-			m->backlightMap = m->backlight; // Dedicated map pre-130
-			m->rimlight = shader->HasRimlight();
-			m->softlight = shader->HasSoftlight();
-			m->prop.rimlightPower = shader->GetRimlightPower();
-			m->prop.softlighting = shader->GetSoftlight();
-		}
-		else {
-			m->backlight = (shader->GetBacklightPower() > 0.0);
-			m->softlight = (shader->GetSubsurfaceRolloff() > 0.0);
-			m->prop.subsurfaceRolloff = shader->GetSubsurfaceRolloff();
-		}
-
-		m->prop.uvOffset = shader->GetUVOffset();
-		m->prop.uvScale = shader->GetUVScale();
-		m->prop.specularColor = shader->GetSpecularColor();
-		m->prop.specularStrength = shader->GetSpecularStrength();
-		m->prop.shininess = shader->GetGlossiness();
-		m->prop.envReflection = shader->GetEnvironmentMapScale();
-		m->prop.backlightPower = shader->GetBacklightPower();
-		m->prop.paletteScale = shader->GetGrayscaleToPaletteScale();
-		m->prop.fresnelPower = shader->GetFresnelPower();
-
-		Color4 emissiveColor = shader->GetEmissiveColor();
-		m->prop.emissiveColor = Vector3(emissiveColor.r, emissiveColor.g, emissiveColor.b);
-		m->prop.emissiveMultiple = shader->GetEmissiveMultiple();
-
-		m->prop.alpha = shader->GetAlpha();
-
-		// Everything that has to come off the lighting shader property itself rather than off the
-		// NiShader interface: the tint colors of the shader types that have one, and the True PBR flag.
-		if (!nif->GetHeader().GetVersion().IsSF()) {
-			auto* bslsp = dynamic_cast<BSLightingShaderProperty*>(shader);
-			if (bslsp) {
-				// Community Shaders "True PBR", which a shape asks for with Shader Flags 2 bit 23 - the bit
-				// NifSkope shows as "Unused 01". Only asked of Skyrim: Fallout 4 shares the block type and
-				// spends that bit on something else, and its shapes have their own shader either way.
-				// The multi layer parallax shader type counts alongside the default one, since True PBR
-				// borrows it purely as somewhere to keep its coat, fuzz and glint parameters. Such a shape
-				// still holds its RMAOS map in slot 5, and reading that as one is far closer than falling
-				// back to vanilla, which would take the same map for an environment mask.
-				if (nif->GetHeader().GetVersion().Stream() < 130) {
-					const uint32_t bslspType = bslsp->GetShaderType();
-					m->pbr = (bslsp->shaderFlags2 & SLSF2_UNUSED01) != 0
-							 && (bslspType == BSLightingShaderPropertyShaderType::BSLSP_DEFAULT
-								 || bslspType == BSLightingShaderPropertyShaderType::BSLSP_MULTILAYERPARALLAX);
-
-					if (m->pbr)
-						wxLogMessage("Shape '%s' was detected as a True PBR material.", shapeName);
-				}
-
-				// Face tint map (FaceGen) of the face tint shader type, always in texture slot 6
-				m->faceTint = bslsp->GetShaderType() == BSLightingShaderPropertyShaderType::BSLSP_FACE;
-
-				if (bslsp->GetShaderType() == BSLightingShaderPropertyShaderType::BSLSP_SKINTINT) {
-					m->tintType = Mesh::TintType::Skin;
-					m->prop.tintColor = bslsp->skinTintColor;
-				}
-				else if (bslsp->GetShaderType() == BSLightingShaderPropertyShaderType::BSLSP_HAIRTINT) {
-					m->tintType = Mesh::TintType::Hair;
-					m->prop.tintColor = bslsp->hairTintColor;
-				}
-			}
-		}
-	}
-
-	NiMaterialProperty* material = nif->GetMaterialProperty(shape);
-	if (material) {
-		m->emissive = material->IsEmissive();
-
-		m->prop.specularColor = material->GetSpecularColor();
-		m->prop.shininess = material->GetGlossiness();
-
-		Color4 emissiveColor = material->GetEmissiveColor();
-		m->prop.emissiveColor = Vector3(emissiveColor.r, emissiveColor.g, emissiveColor.b);
-		m->prop.emissiveMultiple = material->GetEmissiveMultiple();
-
-		m->prop.alpha = material->GetAlpha();
-	}
-
-	NiStencilProperty* stencil = nif->GetStencilProperty(shape);
-	if (stencil) {
-		int drawMode = (stencil->flags & DRAW_MASK) >> DRAW_POS;
-
-		switch (drawMode) {
-			case DRAW_CW:
-				m->doublesided = false;
-				m->cullMode = GL_FRONT;
-				break;
-			case DRAW_BOTH:
-				m->doublesided = true;
-				m->cullMode = GL_BACK;
-				break;
-			case DRAW_CCW:
-			default:
-				m->doublesided = false;
-				m->cullMode = GL_BACK;
-				break;
-		}
-	}
-
-	NiAlphaProperty* alphaProp = nif->GetAlphaProperty(shape);
-	if (alphaProp) {
-		m->alphaFlags = alphaProp->flags;
-		m->alphaThreshold = alphaProp->threshold;
-	}
-
-	m->nVerts = nifVerts.size();
-	m->nTris = nifTris.size();
-
-	if (m->nVerts > 0) {
-		m->verts = std::make_unique<Vector3[]>(m->nVerts);
-		m->norms = std::make_unique<Vector3[]>(m->nVerts);
-		m->tangents = std::make_unique<Vector3[]>(m->nVerts);
-		m->bitangents = std::make_unique<Vector3[]>(m->nVerts);
-		m->vcolors = std::make_unique<Vector3[]>(m->nVerts);
-		m->valpha = std::make_unique<float[]>(m->nVerts);
-		m->texcoord = std::make_unique<Vector2[]>(m->nVerts);
-		m->mask = std::make_unique<float[]>(m->nVerts);
-		m->weight = std::make_unique<float[]>(m->nVerts);
-	}
-
-	if (m->nTris > 0)
-		m->tris = std::make_unique<Triangle[]>(m->nTris);
-
-	m->shapeName = shapeName;
-
-	// Load verts. NIF verts are scaled up by approx. 10 and rotated on the x axis (Z up, Y forward).
-	// Scale down by 10 and rotate on x axis by flipping y and z components. To face the camera, this also mirrors
-	// on X and Y (180 degree y axis rotation.)
-	for (int i = 0; i < m->nVerts; i++)
-		m->verts[i] = Mesh::TransformPosNifToMesh(nifVerts[i]);
-
-	if (nifUvs && !nifUvs->empty()) {
-		for (int i = 0; i < m->nVerts; i++) {
-			m->texcoord[i].u = (*nifUvs)[i].u;
-			m->texcoord[i].v = (*nifUvs)[i].v;
-		}
-		m->textured = true;
-	}
-
-	// Copy triangles
-	for (int t = 0; t < m->nTris; t++)
-		m->tris[t] = nifTris[t];
-
-	if (!nifNorms || nifNorms->empty()) {
-		// Calc weldVerts and normals
-		m->SmoothNormals();
-	}
-	else {
-		// Already have normals, just copy the data over.
-		// Copy normals. Note, normals are transformed the same way the vertices are.
-		for (int i = 0; i < m->nVerts; i++)
-			m->norms[i] = Mesh::TransformDirNifToMesh((*nifNorms)[i]);
-
-		for (auto& extraDataRef : shape->extraDataRefs) {
-			auto integersExtraData = nif->GetHeader().GetBlock<NiIntegersExtraData>(extraDataRef);
-			if (integersExtraData && integersExtraData->name == "LOCKEDNORM")
-				for (auto& i : integersExtraData->integersData)
-					m->lockedNormalIndices.insert(i);
-		}
-
-		// Virtually weld verts across UV seams
-		m->CalcWeldVerts();
-	}
-
-	std::vector<Color4> vColors;
-	if (nif->GetColorsForShape(shape, vColors)) {
-		for (size_t v = 0; v < vColors.size(); v++) {
-			m->vcolors[v].x = vColors.at(v).r;
-			m->vcolors[v].y = vColors.at(v).g;
-			m->vcolors[v].z = vColors.at(v).b;
-			m->valpha[v] = vColors.at(v).a;
-		}
-	}
-
-	m->CalcTangentSpace();
-	m->CreateBVH();
 
 	if (color)
 		m->color = (*color);
@@ -2389,6 +2300,55 @@ Mesh::RenderMode GLSurface::SetMeshRenderMode(const std::string& name, Mesh::Ren
 	Mesh::RenderMode r = m->rendermode;
 	m->rendermode = mode;
 	return r;
+}
+
+void GLSurface::AssignSFMaterial(Mesh* m,
+								 const SFLayeredMaterial& material,
+								 const std::string& vShaderFile,
+								 const std::string& fShaderFile,
+								 const bool reloadTextures) {
+	if (!m || !SetContext())
+		return;
+
+	std::vector<std::string> loadedTextures;
+	GLMaterial* mat = resLoader.AddSFMaterial(SFRenderData::CollectTextures(material),
+											  GLShader::GetSFMaxTextures(),
+											  vShaderFile,
+											  fShaderFile,
+											  reloadTextures,
+											  loadedTextures);
+	if (mat) {
+		std::string shaderError;
+		if (mat->GetShader().GetError(&shaderError)) {
+			wxLogError(wxString(shaderError));
+			wxMessageBox(shaderError, _("OpenGL Error"), wxICON_ERROR);
+		}
+	}
+
+	auto renderData = std::make_shared<SFRenderData>(SFRenderData::Build(material, loadedTextures));
+
+	m->material = mat;
+	m->sfLayered = true;
+	m->doublesided = material.twoSided;
+
+	// Effects and decals blend, additive effects onto what is behind them. Everything else is opaque
+	// and at most alpha tested, which the shader does from the material's own threshold.
+	m->alphaFlags = 0;
+	if (renderData->flags & SFRenderData::FlagAlphaBlend) {
+		const bool additive = (renderData->flags & SFRenderData::FlagEffect) && (material.effectBlendMode == 1 || material.effectEmissiveOnly);
+		constexpr uint16_t srcAlpha = 6 << 1;
+		const uint16_t dst = additive ? 0 : (7 << 5); // GL_ONE or GL_ONE_MINUS_SRC_ALPHA
+		m->alphaFlags = 1 | srcAlpha | dst;
+	}
+
+	if (material.layered)
+		wxLogMessage("Shape '%s' uses Starfield shader model '%s' with %d layer(s) and %zu texture(s).",
+					 m->shapeName,
+					 material.shaderModel,
+					 renderData->numLayers,
+					 loadedTextures.size());
+
+	m->sfRenderData = std::move(renderData);
 }
 
 GLMaterial* GLSurface::AddMaterial(const std::vector<std::string>& textureFiles,

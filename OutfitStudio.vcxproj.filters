@@ -700,6 +700,9 @@
     <ClInclude Include="lib\FSEngine\FSBSA.h">
       <Filter>Libraries\FSEngine</Filter>
     </ClInclude>
+    <ClInclude Include="src\components\ArchiveIndex.h">
+      <Filter>Components</Filter>
+    </ClInclude>
     <ClInclude Include="src\components\DiffData.h">
       <Filter>Components</Filter>
     </ClInclude>
@@ -739,10 +742,25 @@
     <ClInclude Include="src\components\WeightNorm.h">
       <Filter>Components</Filter>
     </ClInclude>
+    <ClInclude Include="src\components\MaskTransfer.h">
+      <Filter>Components</Filter>
+    </ClInclude>
     <ClInclude Include="src\components\Automorph.h">
       <Filter>Components</Filter>
     </ClInclude>
+    <ClInclude Include="src\components\StarfieldSpace.h">
+      <Filter>Components</Filter>
+    </ClInclude>
     <ClInclude Include="src\components\ClippingFixer.h">
+      <Filter>Components</Filter>
+    </ClInclude>
+    <ClInclude Include="src\components\ClothData.h">
+      <Filter>Components</Filter>
+    </ClInclude>
+    <ClInclude Include="src\components\MaskOps.h">
+      <Filter>Components</Filter>
+    </ClInclude>
+    <ClInclude Include="src\components\MeshAnalysis.h">
       <Filter>Components</Filter>
     </ClInclude>
     <ClInclude Include="src\files\ObjFile.h">
@@ -773,6 +791,12 @@
       <Filter>Files</Filter>
     </ClInclude>
     <ClInclude Include="src\files\SFMaterialFile.h">
+      <Filter>Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\files\SFLayeredMaterial.h">
+      <Filter>Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\files\SFMaterialResolver.h">
       <Filter>Files</Filter>
     </ClInclude>
     <ClInclude Include="src\files\SFMaterialGraph.h">
@@ -871,6 +895,21 @@
     <ClInclude Include="src\program\OutfitProject.h">
       <Filter>Program</Filter>
     </ClInclude>
+    <ClInclude Include="src\program\ProjectHost.h">
+      <Filter>Program</Filter>
+    </ClInclude>
+    <ClInclude Include="src\program\ProjectOperations.h">
+      <Filter>Program</Filter>
+    </ClInclude>
+    <ClInclude Include="src\program\BrushStrokeController.h">
+      <Filter>Program</Filter>
+    </ClInclude>
+    <ClInclude Include="src\program\EditorState.h">
+      <Filter>Program</Filter>
+    </ClInclude>
+    <ClInclude Include="src\program\BadBonesDialog.h">
+      <Filter>Program</Filter>
+    </ClInclude>
     <ClInclude Include="src\render\GLShader.h">
       <Filter>Rendering</Filter>
     </ClInclude>
@@ -923,6 +962,12 @@
       <Filter>Utilities</Filter>
     </ClInclude>
     <ClInclude Include="src\utils\StringStuff.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="src\utils\MainThreadDispatcher.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="src\utils\TargetGame.h">
       <Filter>Utilities</Filter>
     </ClInclude>
     <ClInclude Include="lib\gli\core\coord.hpp">
@@ -1534,6 +1579,9 @@
     <ClInclude Include="src\ui\wxBrushSettingsPopup.h">
       <Filter>UI</Filter>
     </ClInclude>
+    <ClInclude Include="src\ui\ArchiveBrowser.h">
+      <Filter>UI</Filter>
+    </ClInclude>
     <ClInclude Include="src\ui\WeightCopyDialog.h">
       <Filter>UI</Filter>
     </ClInclude>
@@ -1546,7 +1594,13 @@
     <ClInclude Include="src\program\AutomationDialog.h">
       <Filter>Program</Filter>
     </ClInclude>
+    <ClInclude Include="src\program\AutomationRunner.h">
+      <Filter>Program</Filter>
+    </ClInclude>
     <ClInclude Include="src\components\Automation.h">
+      <Filter>Components</Filter>
+    </ClInclude>
+    <ClInclude Include="src\components\AutomationJson.h">
       <Filter>Components</Filter>
     </ClInclude>
     <ClInclude Include="src\utils\ConfigDialogUtil.h">
@@ -2118,10 +2172,22 @@
     <ClCompile Include="src\components\WeightNorm.cpp">
       <Filter>Components</Filter>
     </ClCompile>
+    <ClCompile Include="src\components\MaskTransfer.cpp">
+      <Filter>Components</Filter>
+    </ClCompile>
+    <ClCompile Include="src\components\ClothData.cpp">
+      <Filter>Components</Filter>
+    </ClCompile>
     <ClCompile Include="src\components\Automorph.cpp">
       <Filter>Components</Filter>
     </ClCompile>
     <ClCompile Include="src\components\ClippingFixer.cpp">
+      <Filter>Components</Filter>
+    </ClCompile>
+    <ClCompile Include="src\components\MaskOps.cpp">
+      <Filter>Components</Filter>
+    </ClCompile>
+    <ClCompile Include="src\components\MeshAnalysis.cpp">
       <Filter>Components</Filter>
     </ClCompile>
     <ClCompile Include="src\components\DiffData.cpp">
@@ -2155,6 +2221,12 @@
       <Filter>Files</Filter>
     </ClCompile>
     <ClCompile Include="src\files\SFMaterialFile.cpp">
+      <Filter>Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\files\SFLayeredMaterial.cpp">
+      <Filter>Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\files\SFMaterialResolver.cpp">
       <Filter>Files</Filter>
     </ClCompile>
     <ClCompile Include="src\files\SFMaterialGraph.cpp">
@@ -2229,6 +2301,18 @@
     <ClCompile Include="src\program\OutfitProject.cpp">
       <Filter>Program</Filter>
     </ClCompile>
+    <ClCompile Include="src\program\ProjectHost.cpp">
+      <Filter>Program</Filter>
+    </ClCompile>
+    <ClCompile Include="src\program\ProjectOperations.cpp">
+      <Filter>Program</Filter>
+    </ClCompile>
+    <ClCompile Include="src\program\BrushStrokeController.cpp">
+      <Filter>Program</Filter>
+    </ClCompile>
+    <ClCompile Include="src\program\BadBonesDialog.cpp">
+      <Filter>Program</Filter>
+    </ClCompile>
     <ClCompile Include="src\render\GLSurface.cpp">
       <Filter>Rendering</Filter>
     </ClCompile>
@@ -2268,6 +2352,9 @@
     <ClCompile Include="src\render\GLOffscreenBuffer.cpp">
       <Filter>Rendering</Filter>
     </ClCompile>
+    <ClCompile Include="src\render\MeshBuffers.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
     <ClCompile Include="src\components\NormalGenLayers.cpp">
       <Filter>Components</Filter>
     </ClCompile>
@@ -2281,6 +2368,9 @@
       <Filter>Utilities</Filter>
     </ClCompile>
     <ClCompile Include="src\utils\StringStuff.cpp">
+      <Filter>Utilities</Filter>
+    </ClCompile>
+    <ClCompile Include="src\utils\MainThreadDispatcher.cpp">
       <Filter>Utilities</Filter>
     </ClCompile>
     <ClCompile Include="src\utils\WxBuildConfigCheck.cpp">
@@ -2361,6 +2451,12 @@
     <ClCompile Include="src\ui\wxBrushSettingsPopup.cpp">
       <Filter>UI</Filter>
     </ClCompile>
+    <ClCompile Include="src\ui\ArchiveBrowser.cpp">
+      <Filter>UI</Filter>
+    </ClCompile>
+    <ClCompile Include="src\components\ArchiveIndex.cpp">
+      <Filter>Components</Filter>
+    </ClCompile>
     <ClCompile Include="src\ui\WeightCopyDialog.cpp">
       <Filter>UI</Filter>
     </ClCompile>
@@ -2373,10 +2469,13 @@
     <ClCompile Include="src\program\AutomationDialog.cpp">
       <Filter>Program</Filter>
     </ClCompile>
-    <ClCompile Include="src\program\AutomationDialogExecute.cpp">
+    <ClCompile Include="src\program\AutomationRunner.cpp">
       <Filter>Program</Filter>
     </ClCompile>
     <ClCompile Include="src\components\Automation.cpp">
+      <Filter>Components</Filter>
+    </ClCompile>
+    <ClCompile Include="src\components\AutomationJson.cpp">
       <Filter>Components</Filter>
     </ClCompile>
     <ClCompile Include="src\program\SliderDataImportDialog.cpp">
@@ -2427,6 +2526,9 @@
       <Filter>Resources</Filter>
     </Xml>
     <Xml Include="res\xrc\AddProject.xrc">
+      <Filter>Resources</Filter>
+    </Xml>
+    <Xml Include="res\xrc\ArchiveBrowser.xrc">
       <Filter>Resources</Filter>
     </Xml>
   </ItemGroup>

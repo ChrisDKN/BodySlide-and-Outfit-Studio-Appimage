@@ -694,6 +694,9 @@
     <ClInclude Include="src\components\Automorph.h">
       <Filter>Components</Filter>
     </ClInclude>
+    <ClInclude Include="src\components\StarfieldSpace.h">
+      <Filter>Components</Filter>
+    </ClInclude>
     <ClInclude Include="src\files\ObjFile.h">
       <Filter>Files</Filter>
     </ClInclude>
@@ -704,6 +707,12 @@
       <Filter>Files</Filter>
     </ClInclude>
     <ClInclude Include="src\files\SFMaterialFile.h">
+      <Filter>Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\files\SFLayeredMaterial.h">
+      <Filter>Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\files\SFMaterialResolver.h">
       <Filter>Files</Filter>
     </ClInclude>
     <ClInclude Include="src\files\SFMaterialGraph.h">
@@ -797,6 +806,9 @@
       <Filter>Utilities</Filter>
     </ClInclude>
     <ClInclude Include="src\utils\WxScrollUtil.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="src\utils\TargetGame.h">
       <Filter>Utilities</Filter>
     </ClInclude>
     <ClInclude Include="src\files\wxDDSImage.h">
@@ -1836,6 +1848,12 @@
     <ClCompile Include="src\files\SFMaterialFile.cpp">
       <Filter>Files</Filter>
     </ClCompile>
+    <ClCompile Include="src\files\SFLayeredMaterial.cpp">
+      <Filter>Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\files\SFMaterialResolver.cpp">
+      <Filter>Files</Filter>
+    </ClCompile>
     <ClCompile Include="src\files\SFMaterialGraph.cpp">
       <Filter>Files</Filter>
     </ClCompile>
@@ -1897,6 +1915,9 @@
       <Filter>Rendering</Filter>
     </ClCompile>
     <ClCompile Include="src\render\GLOffscreenBuffer.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="src\render\MeshBuffers.cpp">
       <Filter>Rendering</Filter>
     </ClCompile>
     <ClCompile Include="src\program\NormalsGenDialog.cpp">

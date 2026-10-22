@@ -32,6 +32,7 @@ enum class AutomationStepType {
 	SetBoneTransform,
 	RemoveSkinning,
 	ExportFile,
+	ExportSFMorphs,
 	SaveProject,
 	ImportFile,
 	ImportSliderData,
@@ -89,7 +90,7 @@ enum class AutomationStepType {
 	LogMessage
 };
 
-constexpr int AutomationStepTypeCount = 64;
+constexpr int AutomationStepTypeCount = 65;
 static_assert(static_cast<int>(AutomationStepType::LogMessage) + 1 == AutomationStepTypeCount,
 	"AutomationStepTypeCount must match the number of enum values");
 
@@ -281,6 +282,8 @@ struct AutomationStep {
 	std::string saveReplaceFrom; // Batch: replace this word in original fields
 	std::string saveReplaceTo;   // Batch: replace with this word
 	std::string saveSuffix;      // Batch: append suffix to original fields
+	std::string saveSFMorphPath;        // Starfield morph.dat output folder (relative to game data path)
+	std::string saveSFMorphTargetShape; // Starfield morph target shape name
 
 	// DuplicateShape params
 	std::string dupNewName;
@@ -301,6 +304,9 @@ struct AutomationStep {
 	bool exportUseOriginalPath = false; // Use original file path from batch mode
 	std::string exportPrefix;
 	std::string exportSuffix;
+
+	// ExportSFMorphs params
+	std::string exportSFMorphsFolder; // Folder that receives morph.dat (relative to game data path)
 
 	// SetSliderProperties params
 	std::vector<std::string> sliderPropNames;
@@ -621,3 +627,18 @@ public:
 	// Substitute placeholders like {{KEY}} in all string fields
 	void SubstitutePlaceholders(const std::map<std::string, std::string>& vars);
 };
+
+// Texture slots of a shader, as Set Texture Paths steps name them
+struct AutomationTexturePathDef {
+	int index;
+	const char* name;
+	const char* label;
+};
+
+const std::vector<AutomationTexturePathDef>& GetAutomationTexturePathDefs();
+const AutomationTexturePathDef* FindAutomationTexturePathDef(int index);
+// Index of a texture slot by name or label, or -1
+int AutomationTexturePathIndexForName(const std::string& name);
+// Index of a texture path entry, from its index or else its name
+int ResolveAutomationTexturePathIndex(const AutomationStep::TexturePath& path);
+std::string AutomationTexturePathNameForIndex(int index);

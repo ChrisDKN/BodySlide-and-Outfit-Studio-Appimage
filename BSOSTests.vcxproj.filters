@@ -10,12 +10,21 @@
     <Filter Include="Utilities">
       <UniqueIdentifier>{7648bcdb-ae61-45de-b574-4caa0d137f28}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Components">
+      <UniqueIdentifier>{5d0a7f3e-2b8c-4c1e-9f6a-8e3b1c2d4a70}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Libraries">
+      <UniqueIdentifier>{a8c4e2d1-6f3b-4e9a-b7c5-1d2e3f4a5b61}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\files\SFMaterialDatabase.h">
       <Filter>Files</Filter>
     </ClInclude>
     <ClInclude Include="src\files\SFMaterialFile.h">
+      <Filter>Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\files\SFLayeredMaterial.h">
       <Filter>Files</Filter>
     </ClInclude>
     <ClInclude Include="src\files\SFMaterialGraph.h">
@@ -27,9 +36,87 @@
     <ClInclude Include="src\utils\StringStuff.h">
       <Filter>Utilities</Filter>
     </ClInclude>
+    <ClInclude Include="lib\FSEngine\FSBSA.h">
+      <Filter>Libraries</Filter>
+    </ClInclude>
+    <ClInclude Include="lib\LZ4F\lz4.h">
+      <Filter>Libraries</Filter>
+    </ClInclude>
+    <ClInclude Include="lib\LZ4F\lz4frame.h">
+      <Filter>Libraries</Filter>
+    </ClInclude>
+    <ClInclude Include="lib\LZ4F\lz4hc.h">
+      <Filter>Libraries</Filter>
+    </ClInclude>
+    <ClInclude Include="lib\LZ4F\xxhash.h">
+      <Filter>Libraries</Filter>
+    </ClInclude>
+    <ClInclude Include="lib\nifly\include\Object3d.hpp">
+      <Filter>Libraries</Filter>
+    </ClInclude>
+    <ClInclude Include="src\files\GameDataStream.h">
+      <Filter>Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\files\SFMaterialResolver.h">
+      <Filter>Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\utils\ConfigurationManager.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="lib\FSEngine\FSEngine.h">
+      <Filter>Libraries</Filter>
+    </ClInclude>
+    <ClInclude Include="lib\FSEngine\FSManager.h">
+      <Filter>Libraries</Filter>
+    </ClInclude>
+    <ClInclude Include="lib\nifly\include\NifFile.hpp">
+      <Filter>Libraries</Filter>
+    </ClInclude>
+    <ClInclude Include="lib\TinyXML-2\tinyxml2.h">
+      <Filter>Libraries</Filter>
+    </ClInclude>
+    <ClInclude Include="src\components\ArchiveIndex.h">
+      <Filter>Components</Filter>
+    </ClInclude>
+    <ClInclude Include="src\components\MaskTransfer.h">
+      <Filter>Components</Filter>
+    </ClInclude>
+    <ClInclude Include="src\components\ClothData.h">
+      <Filter>Components</Filter>
+    </ClInclude>
+    <ClInclude Include="src\components\StarfieldSpace.h">
+      <Filter>Components</Filter>
+    </ClInclude>
+    <ClInclude Include="src\files\HkxFile.h">
+      <Filter>Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\files\SFMorphFile.h">
+      <Filter>Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\utils\AABBTree.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="src\utils\PlatformUtil.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="src\utils\FileSearchUtil.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="tests\SFMaterialDatabaseTest.cpp">
+      <Filter>Tests</Filter>
+    </ClCompile>
+    <ClCompile Include="tests\AnimTest.cpp">
+      <Filter>Tests</Filter>
+    </ClCompile>
+    <ClCompile Include="tests\ClothDataTest.cpp">
+      <Filter>Tests</Filter>
+    </ClCompile>
+    <ClCompile Include="src\components\Anim.cpp">
+      <Filter>Components</Filter>
+    </ClCompile>
+    <ClCompile Include="tests\SFLayeredMaterialTest.cpp">
       <Filter>Tests</Filter>
     </ClCompile>
     <ClCompile Include="tests\SFMaterialFileTest.cpp">
@@ -44,6 +131,9 @@
     <ClCompile Include="src\files\SFMaterialFile.cpp">
       <Filter>Files</Filter>
     </ClCompile>
+    <ClCompile Include="src\files\SFLayeredMaterial.cpp">
+      <Filter>Files</Filter>
+    </ClCompile>
     <ClCompile Include="src\files\SFMaterialGraph.cpp">
       <Filter>Files</Filter>
     </ClCompile>
@@ -52,6 +142,126 @@
     </ClCompile>
     <ClCompile Include="src\utils\StringStuff.cpp">
       <Filter>Utilities</Filter>
+    </ClCompile>
+    <ClCompile Include="tests\ArchiveIndexTest.cpp">
+      <Filter>Tests</Filter>
+    </ClCompile>
+    <ClCompile Include="tests\ArchiveTest.cpp">
+      <Filter>Tests</Filter>
+    </ClCompile>
+    <ClCompile Include="tests\HkxFileTest.cpp">
+      <Filter>Tests</Filter>
+    </ClCompile>
+    <ClCompile Include="tests\MaskTransferTest.cpp">
+      <Filter>Tests</Filter>
+    </ClCompile>
+    <ClCompile Include="tests\SFMorphFileTest.cpp">
+      <Filter>Tests</Filter>
+    </ClCompile>
+    <ClCompile Include="tests\StarfieldSpaceTest.cpp">
+      <Filter>Tests</Filter>
+    </ClCompile>
+    <ClCompile Include="src\components\ArchiveIndex.cpp">
+      <Filter>Components</Filter>
+    </ClCompile>
+    <ClCompile Include="src\components\MaskTransfer.cpp">
+      <Filter>Components</Filter>
+    </ClCompile>
+    <ClCompile Include="src\components\ClothData.cpp">
+      <Filter>Components</Filter>
+    </ClCompile>
+    <ClCompile Include="src\files\HkxFile.cpp">
+      <Filter>Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\files\SFMorphFile.cpp">
+      <Filter>Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\utils\AABBTree.cpp">
+      <Filter>Utilities</Filter>
+    </ClCompile>
+    <ClCompile Include="src\utils\PlatformUtil.cpp">
+      <Filter>Utilities</Filter>
+    </ClCompile>
+    <ClCompile Include="src\utils\FileSearchUtil.cpp">
+      <Filter>Utilities</Filter>
+    </ClCompile>
+    <ClCompile Include="lib\FSEngine\FSBSA.cpp">
+      <Filter>Libraries</Filter>
+    </ClCompile>
+    <ClCompile Include="lib\LZ4F\lz4.c">
+      <Filter>Libraries</Filter>
+    </ClCompile>
+    <ClCompile Include="lib\LZ4F\lz4frame.c">
+      <Filter>Libraries</Filter>
+    </ClCompile>
+    <ClCompile Include="lib\LZ4F\lz4hc.c">
+      <Filter>Libraries</Filter>
+    </ClCompile>
+    <ClCompile Include="lib\LZ4F\xxhash.c">
+      <Filter>Libraries</Filter>
+    </ClCompile>
+    <ClCompile Include="lib\nifly\src\Object3d.cpp">
+      <Filter>Libraries</Filter>
+    </ClCompile>
+    <ClCompile Include="tests\StarfieldDataTest.cpp">
+      <Filter>Tests</Filter>
+    </ClCompile>
+    <ClCompile Include="src\files\GameDataStream.cpp">
+      <Filter>Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\files\SFMaterialResolver.cpp">
+      <Filter>Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\utils\ConfigurationManager.cpp">
+      <Filter>Utilities</Filter>
+    </ClCompile>
+    <ClCompile Include="lib\FSEngine\FSEngine.cpp">
+      <Filter>Libraries</Filter>
+    </ClCompile>
+    <ClCompile Include="lib\FSEngine\FSManager.cpp">
+      <Filter>Libraries</Filter>
+    </ClCompile>
+    <ClCompile Include="lib\nifly\src\Animation.cpp">
+      <Filter>Libraries</Filter>
+    </ClCompile>
+    <ClCompile Include="lib\nifly\src\BasicTypes.cpp">
+      <Filter>Libraries</Filter>
+    </ClCompile>
+    <ClCompile Include="lib\nifly\src\bhk.cpp">
+      <Filter>Libraries</Filter>
+    </ClCompile>
+    <ClCompile Include="lib\nifly\src\ExtraData.cpp">
+      <Filter>Libraries</Filter>
+    </ClCompile>
+    <ClCompile Include="lib\nifly\src\Factory.cpp">
+      <Filter>Libraries</Filter>
+    </ClCompile>
+    <ClCompile Include="lib\nifly\src\Geometry.cpp">
+      <Filter>Libraries</Filter>
+    </ClCompile>
+    <ClCompile Include="lib\nifly\src\NifFile.cpp">
+      <Filter>Libraries</Filter>
+    </ClCompile>
+    <ClCompile Include="lib\nifly\src\NifUtil.cpp">
+      <Filter>Libraries</Filter>
+    </ClCompile>
+    <ClCompile Include="lib\nifly\src\Nodes.cpp">
+      <Filter>Libraries</Filter>
+    </ClCompile>
+    <ClCompile Include="lib\nifly\src\Objects.cpp">
+      <Filter>Libraries</Filter>
+    </ClCompile>
+    <ClCompile Include="lib\nifly\src\Particles.cpp">
+      <Filter>Libraries</Filter>
+    </ClCompile>
+    <ClCompile Include="lib\nifly\src\Shaders.cpp">
+      <Filter>Libraries</Filter>
+    </ClCompile>
+    <ClCompile Include="lib\nifly\src\Skin.cpp">
+      <Filter>Libraries</Filter>
+    </ClCompile>
+    <ClCompile Include="lib\TinyXML-2\tinyxml2.cpp">
+      <Filter>Libraries</Filter>
     </ClCompile>
   </ItemGroup>
 </Project>

@@ -754,6 +754,7 @@
     <ClInclude Include="resource.h" />
     <ClInclude Include="src\components\Anim.h" />
     <ClInclude Include="src\components\Automorph.h" />
+    <ClInclude Include="src\components\StarfieldSpace.h" />
     <ClInclude Include="src\components\BuildSelection.h" />
     <ClInclude Include="src\components\ClippingFixer.h" />
     <ClInclude Include="src\components\DiffData.h" />
@@ -800,6 +801,8 @@
     <ClInclude Include="src\files\ResourceLoader.h" />
     <ClInclude Include="src\files\SFMaterialDatabase.h" />
     <ClInclude Include="src\files\SFMaterialFile.h" />
+    <ClInclude Include="src\files\SFLayeredMaterial.h" />
+    <ClInclude Include="src\files\SFMaterialResolver.h" />
     <ClInclude Include="src\files\SFMaterialGraph.h" />
     <ClInclude Include="src\files\SFMorphFile.h" />
     <ClInclude Include="src\files\SFResourceHash.h" />
@@ -830,6 +833,7 @@
     <ClInclude Include="src\utils\StackTrace.h" />
     <ClInclude Include="src\utils\StringStuff.h" />
     <ClInclude Include="src\utils\WxScrollUtil.h" />
+    <ClInclude Include="src\utils\TargetGame.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="lib\FSEngine\FSBSA.cpp" />
@@ -904,6 +908,8 @@
     <ClCompile Include="src\files\ResourceLoader.cpp" />
     <ClCompile Include="src\files\SFMaterialDatabase.cpp" />
     <ClCompile Include="src\files\SFMaterialFile.cpp" />
+    <ClCompile Include="src\files\SFLayeredMaterial.cpp" />
+    <ClCompile Include="src\files\SFMaterialResolver.cpp" />
     <ClCompile Include="src\files\SFMaterialGraph.cpp" />
     <ClCompile Include="src\files\SFMorphFile.cpp" />
     <ClCompile Include="src\files\SFResourceHash.cpp" />
@@ -918,6 +924,7 @@
     <ClCompile Include="src\render\GLHDRiEnvironment.cpp" />
     <ClCompile Include="src\render\GLMaterial.cpp" />
     <ClCompile Include="src\render\GLOffscreenBuffer.cpp" />
+    <ClCompile Include="src\render\MeshBuffers.cpp" />
     <ClCompile Include="src\render\GLShader.cpp" />
     <ClCompile Include="src\render\GLSurface.cpp" />
     <ClCompile Include="src\ui\PreviewPanel.cpp" />

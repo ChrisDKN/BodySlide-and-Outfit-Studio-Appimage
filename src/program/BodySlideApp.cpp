@@ -210,6 +210,10 @@ bool BodySlideApp::OnInit() {
 	if (cmdPreviewMode && !cmdPreviewNifs.empty()) {
 		wxLogMessage("BodySlide preview mode initialized.");
 
+		// The main frame's data loading, which preview mode skips, is what makes the archives available
+		// otherwise. Without them the preview misses every texture, material and mesh kept in one.
+		GameUtil::InitArchives();
+
 		// Resolve the preset of a preset file given on the command line before the projects are loaded.
 		LoadCmdPresetFile();
 
@@ -1584,12 +1588,11 @@ bool BodySlideApp::WriteSFMorphFile(const std::string& morphFolder, SliderSet& s
 
 	auto zapRanges = FindContinuousRanges(shapeZapIndices);
 
-	std::vector<Vector3> baseVerts;
-	std::vector<Vector2> baseUVs;
-	std::vector<Triangle> baseTris;
-	nif.GetVertsForShape(shape, baseVerts);
-	nif.GetUvsForShape(shape, baseUVs);
-	shape->GetTriangles(baseTris);
+	SFMorphNormalSettings normalSettings;
+	normalSettings.smoothSeamNormals = sliderSet.GetSmoothSeamNormals(targetShapeName);
+	normalSettings.smoothSeamNormalsAngle = sliderSet.GetSmoothSeamNormalsAngle(targetShapeName);
+	normalSettings.lockNormals = sliderSet.GetLockNormals(targetShapeName);
+	const SFMorphShape morphShape = SFMorphShape::FromShape(nif, shape, normalSettings);
 
 	SFMorphFile morphFile;
 	morphFile.SetVertexCount(shapeVertCount - static_cast<int>(shapeZapIndices.size()));
@@ -1623,62 +1626,12 @@ bool BodySlideApp::WriteSFMorphFile(const std::string& morphFolder, SliderSet& s
 		if (morphOffsets.empty())
 			continue;
 
-		std::unordered_map<uint16_t, Vector3> morphNormals;
-		std::unordered_map<uint16_t, Vector3> morphTangents;
-
-		std::vector<Vector3> morphedVerts = baseVerts;
-
-		if (morphedVerts.size() == diffs.size()) {
-			for (size_t v = 0; v < morphedVerts.size(); v++)
-				morphedVerts[v] += diffs[v];
-		}
-
-		int nVerts = static_cast<int>(morphedVerts.size());
-		int nTris = static_cast<int>(baseTris.size());
-
-		if (nVerts > 0 && nTris > 0) {
-			Mesh tmpMesh{};
-			tmpMesh.nVerts = nVerts;
-			tmpMesh.nTris = nTris;
-			tmpMesh.verts = std::make_unique<Vector3[]>(nVerts);
-			tmpMesh.norms = std::make_unique<Vector3[]>(nVerts);
-			tmpMesh.tangents = std::make_unique<Vector3[]>(nVerts);
-			tmpMesh.bitangents = std::make_unique<Vector3[]>(nVerts);
-			tmpMesh.texcoord = std::make_unique<Vector2[]>(nVerts);
-
-			if (nTris > 0)
-				tmpMesh.tris = std::make_unique<Triangle[]>(nTris);
-
-			for (int v = 0; v < nVerts; v++)
-				tmpMesh.verts[v] = Mesh::TransformPosNifToMesh(morphedVerts[v]);
-
-			if (!baseUVs.empty()) {
-				for (int v = 0; v < nVerts && v < static_cast<int>(baseUVs.size()); v++) {
-					tmpMesh.texcoord[v].u = baseUVs[v].u;
-					tmpMesh.texcoord[v].v = baseUVs[v].v;
-				}
-			}
-
-			for (int t = 0; t < nTris; t++)
-				tmpMesh.tris[t] = baseTris[t];
-
-			tmpMesh.SmoothNormals();
-
-			for (const auto& morphOffset : morphOffsets) {
-				const int v = morphOffset.first;
-				if (v >= 0 && v < nVerts) {
-					morphNormals[v] = Mesh::TransformDirMeshToNif(tmpMesh.norms[v]);
-					morphTangents[v] = Mesh::TransformDirMeshToNif(tmpMesh.tangents[v]);
-				}
-			}
-		}
-
 		if (morphFile.morphOffsetsCache.size() >= SFMaxShapeKeys) {
 			wxLogWarning("Starfield morph.dat supports at most 128 morphs; '%s' and any remaining morphs were skipped.", sliderSet[s].name);
 			break;
 		}
 
-		morphFile.AddMorph(sliderSet[s].name, morphOffsets, {}, morphNormals, morphTangents);
+		morphShape.AddMorph(morphFile, sliderSet[s].name, morphOffsets);
 	}
 
 	if (morphFile.morphOffsetsCache.empty()) {
@@ -1959,8 +1912,9 @@ void BodySlideApp::InitPreview() {
 	auto extraNifPaths = multiProjectMode ? preview->GetExtraNifPaths() : std::vector<std::string>{};
 	bool isMultiProject = multiProjectMode;
 	PreviewPanel* targetPreview = preview;
+	std::string dataPath = Config["GameDataPath"];
 
-	previewLoadThread = std::thread([this, gen, projectInfos, extraNifPaths, isMultiProject, targetPreview]() {
+	previewLoadThread = std::thread([this, gen, projectInfos, extraNifPaths, isMultiProject, targetPreview, dataPath]() {
 		PerformanceTimer timing("BodySlide preview worker");
 		struct ProjectResult {
 			size_t index;
@@ -1993,6 +1947,10 @@ void BodySlideApp::InitPreview() {
 				result.baseNif = nullptr;
 				continue;
 			}
+
+			if (result.baseNif->GetHeader().GetVersion().IsSF())
+				for (const auto& meshPath : GameDataStream::LoadExternalGeometry(*result.baseNif, dataPath, info.inputFileName))
+					wxLogWarning("Unable to locate external mesh data '%s' of nif file: %s", meshPath, info.inputFileName);
 
 			result.modNif.CopyFrom(*result.baseNif);
 			timing.Mark("load and copy NIF");
@@ -2397,6 +2355,10 @@ bool BodySlideApp::LoadExternalReference(const SliderSet& sliderSet) {
 		return false;
 	}
 
+	if (referenceNif->GetHeader().GetVersion().IsSF())
+		for (const auto& meshPath : GameDataStream::LoadExternalGeometry(*referenceNif, Config["GameDataPath"], refInputFile))
+			wxLogWarning("Unable to locate external mesh data '%s' of nif file: %s", meshPath, refInputFile);
+
 	// Verify the shape exists
 	auto refShape = referenceNif->FindBlockByName<NiShape>(referenceShapeName);
 	if (!refShape) {
@@ -2577,7 +2539,7 @@ void BodySlideApp::PostProcessPreview(std::vector<ShapePreviewData>& shapeData, 
 
 			// Collide with the shape the sliders describe, not the base shape
 			for (auto& physics : previewPhysics)
-				if (physics.projectIdx == sd.projectIdx)
+				if (physics.projectIdx == static_cast<size_t>(sd.projectIdx))
 					physics.controller->SetShapeVertices(sd.name, sd.verts);
 
 			ApplyPreviewSkinning(sd.projectIdx, sd.name, sd.verts);
@@ -3583,6 +3545,8 @@ bool BodySlideApp::SetDefaultConfig() {
 	Config.SetDefaultValue("GameRegVal/Fallout4VR", "Installed Path");
 	Config.SetDefaultValue("GameRegKey/SkyrimVR", "Software\\Bethesda Softworks\\Skyrim VR");
 	Config.SetDefaultValue("GameRegVal/SkyrimVR", "Installed Path");
+	Config.SetDefaultValue("GameRegKey/Starfield", "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Steam App 1716740");
+	Config.SetDefaultValue("GameRegVal/Starfield", "InstallLocation");
 
 	// Target game not set, show setup dialog
 	if (currentTarget == -1)
@@ -3592,18 +3556,11 @@ bool BodySlideApp::SetDefaultConfig() {
 	targetGame = (TargetGame)Config.GetIntValue("TargetGame");
 
 #ifdef _WINDOWS
-	wxString gameKey = Config["GameRegKey/" + GameUtil::TargetGames[targetGame]];
-	wxString gameValueKey = Config["GameRegVal/" + GameUtil::TargetGames[targetGame]];
-
 	if (Config["GameDataPath"].empty()) {
-		wxRegKey key(wxRegKey::HKLM, gameKey, wxRegKey::WOW64ViewMode_32);
-		if (!gameKey.empty() && key.Exists()) {
-			wxString installPath;
-			if (key.HasValues() && key.QueryValue(gameValueKey, installPath)) {
-				installPath.Append("Data").Append(PathSepChar);
-				Config.SetDefaultValue("GameDataPath", installPath.ToUTF8().data());
-				wxLogMessage("Registry game data path: %s", installPath);
-			}
+		wxString installPath = GameUtil::GetRegistryDataPath(targetGame);
+		if (!installPath.empty()) {
+			Config.SetDefaultValue("GameDataPath", installPath.ToUTF8().data());
+			wxLogMessage("Registry game data path: %s", installPath);
 		}
 	}
 #endif

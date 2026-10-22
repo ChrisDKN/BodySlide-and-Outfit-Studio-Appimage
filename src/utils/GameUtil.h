@@ -51,6 +51,10 @@ namespace GameUtil {
 	/// Data folder. Returns an empty string when the game cannot be located.
 	wxString GetGameDataPath(int targ);
 
+	/// Get the game data path from the Windows registry using config "GameRegKey/<gamename>" and "GameRegVal/<gamename>".
+	/// Returns an empty string if not found or not on Windows.
+	wxString GetRegistryDataPath(int targ);
+
 	/// Initialize archive loading (BSA/BA2 files) for the currently configured game.
 	void InitArchives();
 

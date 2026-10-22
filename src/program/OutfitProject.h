@@ -7,8 +7,17 @@ See the included LICENSE file
 
 #include "../components/Anim.h"
 #include "../components/Automorph.h"
+#include "../components/ClothData.h"
 #include "../components/Mesh.h"
-#include "OutfitStudio.h"
+#include "../components/UndoState.h"
+#include "../files/ObjFile.h"
+#include "../files/SFMaterialResolver.h"
+#include "ProjectHost.h"
+#include "../utils/TargetGame.h"
+
+#ifdef USE_FBXSDK
+#include "../files/FBXWrangler.h"
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -53,7 +62,8 @@ struct SliderDataLocation {
 	std::string fileName;
 	std::string dataFileName;
 	std::string dataNameInFile;
-	bool local = false;
+	bool local = false;	 // Data of this project
+	bool linked = false; // Data in the .osd file of another project in the same data folder
 	bool resolved = false;
 	bool isBSD = false;
 	std::string resolvedPath;
@@ -61,8 +71,39 @@ struct SliderDataLocation {
 	std::vector<std::string> dataFolders;
 };
 
-class OutfitStudioFrame;
-class SFMaterialDatabase;
+// Answers to the questions an OBJ or FBX import can ask. Unset answers are asked through the host.
+struct ImportChoices {
+	std::optional<bool> copyReferenceSkinTransform;
+	// The merge shape has the same vertex count: update it instead of adding a new shape
+	std::optional<bool> updateMatchingShape;
+	std::optional<bool> updatePositions;
+	std::optional<bool> updateUVs;
+	std::optional<bool> updateNormals;
+	std::optional<bool> updateWeights; // FBX only
+	std::optional<std::string> newShapeName;
+};
+
+// Bones whose transforms are inconsistent, and the fix chosen for each of them.
+struct BadBonesReport {
+	struct ShapeBadBones {
+		std::unordered_map<std::string, nifly::MatTransform> badStandard, badCustom;
+		bool fixStanSkin = false;
+	};
+
+	struct BadCustomBone {
+		std::unordered_set<std::string> badShapes, goodShapes;
+		enum FixType { DoNothing, TrustNode, TrustSkin };
+		int fixtype = DoNothing;
+		std::string trustShape;
+	};
+
+	// Every skinned shape by name, including those without bad bones
+	std::unordered_map<std::string, ShapeBadBones> shapeBBs;
+	// Bad custom bones by bone name
+	std::unordered_map<std::string, BadCustomBone> badCBs;
+	bool found = false;
+};
+
 struct UndoStateShape;
 struct UndoStateShapeDelete;
 
@@ -144,7 +185,8 @@ std::vector<bool> CalcVertexListForAsymmetryTasks(const SymmetricVertices& symve
 void AddWeldedToVertexList(const Mesh::WeldVertsType& welcVerts, std::vector<bool>& selVerts);
 
 class OutfitProject {
-	OutfitStudioFrame* owner = nullptr;
+	IProjectHost* host = nullptr;
+	std::unique_ptr<NonInteractiveHost> ownHost;
 
 	void UpdateProgress(int val, const wxString& msg = "");
 
@@ -152,15 +194,19 @@ class OutfitProject {
 	AnimInfo workAnim;
 	nifly::NiShape* baseShape = nullptr;
 
-	// All cloth data blocks that have been loaded during work
-	std::unordered_map<std::string, std::unique_ptr<nifly::BSClothExtraData>> clothData;
+	// Original cloth belongs to the imported shapes, not to an export-time choice.
+	ClothData clothData;
+
+	struct ShapeReferenceSource {
+		std::string projectFile;
+		std::string projectName;
+	};
+	std::unordered_map<std::string, ShapeReferenceSource> shapeRefSources;
 
 	// All HDT-SMP physics links that sat on the root node of a loaded NIF. The
 	// game reads only one of them, so a single one is picked for the output.
 	std::vector<std::unique_ptr<nifly::NiStringExtraData>> rootPhysicsData;
 
-	std::unique_ptr<std::istream> GetExternalGeometryStream(const std::string& dir, const std::string& path, const std::string& nifFilePath = std::string()) const;
-	bool GetSFMaterialJSON(const std::string& matPath, std::string& jsonOutput);
 	void ValidateNIF(nifly::NifFile& nif, const std::string& nifFilePath = std::string());
 
 	// Records the HDT-SMP links on the root node of a NIF that is about to be
@@ -191,11 +237,19 @@ class OutfitProject {
 	void ResolveTargetConflictsForIncomingShapes(const std::vector<std::pair<std::string, std::string>>& incomingShapeTargets);
 	bool ResolveSliderDataEntry(const SliderDataKey& key, size_t& sliderIndex, size_t& dataIndex);
 	bool ShapeSliderDataIsLocalOnly(const std::string& shapeName);
+	std::string ProjectOSDFileName();
+	// Local slider data can point to the .osd file of another project in the same data folder.
+	bool SliderDataIsLinked(const DiffInfo& dataFile);
+	void UnlinkSliderData(DiffInfo& dataFile);
+	// Whether saving keeps the slider data entry as it is instead of writing its data to the project's own .osd file.
+	bool KeepSliderDataLink(const DiffInfo* dataFile,
+							const std::string& shapeName,
+							const bool isBaseShape,
+							const bool hasDiff,
+							const std::string& osdFileName,
+							const std::string& prevOSDFileName);
 
-	std::vector<std::unique_ptr<SFMaterialDatabase>> sfMaterialDbs;
-	std::vector<std::string> sfMaterialDbContents;
-	std::vector<std::unique_ptr<std::istringstream>> sfMaterialDbStreams;
-	bool sfMaterialDbsLoaded = false;
+	SFMaterialResolver sfMaterialResolver;
 
 	// Applies the inverse of the blended pose transform to a NIF-space diff
 	// vector for a single vertex, converting it from posed space to rest space.
@@ -226,6 +280,8 @@ public:
 
 	std::unordered_map<std::string, std::vector<std::string>> shapeTextures;
 	std::unordered_map<std::string, MaterialFile> shapeMaterialFiles;
+	// Starfield layered materials by shape, with texture paths resolved against the data folder
+	std::unordered_map<std::string, std::shared_ptr<const SFLayeredMaterial>> shapeSFMaterials;
 
 	// Physics XML files ("HDT Skinned Mesh Physics Object" extra data) that
 	// were linked to each shape by the NIF it came from. Only the first NIF
@@ -238,13 +294,38 @@ public:
 	// is about to be merged into the work NIF, keyed by shape name.
 	void CapturePhysicsFiles(nifly::NifFile& nif, const std::vector<nifly::NiShape*>& shapes);
 
-	// Set while an unattended script drives the project. Prompts that would
-	// otherwise stall the run fall back to their default answer instead.
-	bool suppressPrompts = false;
+	// Without a host, the project runs unattended and answers prompts with their defaults.
+	// Copy of the editable project data, to return to after trying out a change.
+	// Not included: the shared skeleton, cloth and physics extra data, and the file names the project was saved as.
+	struct Snapshot {
+		nifly::NifFile workNif;
+		AnimInfo workAnim;
+		DiffDataSets baseDiffData;
+		DiffDataSets morphResults;
+		std::unordered_map<std::string, std::string> morphDataNames;
+		SliderSet activeSet;
+		std::string outfitName;
+		std::string baseShapeName;
+		std::string refProjectFile;
+		std::string refProjectName;
+		std::string refShapeName;
+		std::unordered_map<std::string, ShapeReferenceSource> shapeRefSources;
+		std::unordered_map<std::string, std::vector<std::string>> shapeTextures;
+		std::unordered_map<std::string, MaterialFile> shapeMaterialFiles;
+		std::unordered_map<std::string, std::shared_ptr<const SFLayeredMaterial>> shapeSFMaterials;
+		std::unordered_map<std::string, std::vector<std::string>> shapePhysicsFiles;
+		ClothData::ShapeSources clothSources;
+	};
 
-	// inOwner is meant to provide access to OutfitStudio for the purposes of reporting process status only.
-	OutfitProject(OutfitStudioFrame* inOwner = nullptr);
+	std::unique_ptr<Snapshot> CaptureSnapshot();
+	// Shape pointers into the work NIF are invalid afterwards
+	void RestoreSnapshot(const Snapshot& snapshot);
+
+	// Without loadSkeleton the shared skeleton stays as it is, for a project loaded next to the open one.
+	explicit OutfitProject(IProjectHost* inHost = nullptr, bool loadSkeleton = true);
 	~OutfitProject();
+
+	IProjectHost& GetHost() { return *host; }
 
 	wxString mFileName;
 	wxString mOutfitName;
@@ -270,6 +351,13 @@ public:
 	std::string mRefProjectName;    // Slider set name in the OSP file
 	std::string mRefShapeName;      // Shape name in the project
 
+	// Shape names in display and output order
+	std::vector<std::string> GetShapeOrder() { return workNif.GetShapeNames(); }
+
+	// Reference project a shape came from. It is restored when the shape becomes the reference again.
+	bool GetShapeReferenceSource(const std::string& shapeName, std::string& outProjectFile, std::string& outProjectName) const;
+	void SetShapeReferenceSource(const std::string& shapeName, const std::string& projectFile, const std::string& projectName);
+
 	// Returns a string error message or empty string on success.
 	std::string Save(const wxFileName& sliderSetFile,
 					 const wxString& strOutfitName,
@@ -284,7 +372,7 @@ public:
 					 const wxString& strSFMorphPath = "",
 					 const wxString& strSFMorphTargetShape = "");
 
-	bool SaveSliderData(const std::string& fileName, bool copyRef = true);
+	bool SaveSliderData(const std::string& fileName, bool copyRef = true, const std::string& osdFileName = "", const std::string& prevOSDFileName = "");
 
 	nifly::NifFile* GetWorkNif() { return &workNif; }
 	AnimInfo* GetWorkAnim() { return &workAnim; }
@@ -293,7 +381,8 @@ public:
 	// Object" extra data to a readable stream (loose game data folder file,
 	// relative to the project's input NIF, or from loaded archives).
 	std::unique_ptr<std::istream> GetPhysicsXmlStream(const std::string& xmlPath);
-	std::unordered_map<std::string, std::unique_ptr<nifly::BSClothExtraData>>& GetClothData() { return clothData; }
+	const ClothData::Blocks& GetClothData() const { return clothData.GetBlocks(); }
+	void AddClothData(const std::string& source, std::unique_ptr<nifly::BSClothExtraData> block) { clothData.AddManual(source, std::move(block)); }
 
 	nifly::NiShape* GetBaseShape() { return baseShape; }
 	void SetBaseShape(nifly::NiShape* shape, const bool moveData = true);
@@ -403,6 +492,7 @@ public:
 
 	std::vector<std::string> GetShapeTextures(nifly::NiShape* shape);
 	bool GetShapeMaterialFile(nifly::NiShape* shape, MaterialFile& outMatFile);
+	std::shared_ptr<const SFLayeredMaterial> GetShapeSFMaterial(nifly::NiShape* shape);
 
 	void SetTextures();
 	void SetTextures(const std::vector<std::string>& textureFiles);
@@ -425,6 +515,9 @@ public:
 	// pose-independent undo/redo. Only has effect when bPose is true.
 	void ComputeUndoRestDiffs(nifly::NiShape* shape, UndoStateShape& uss);
 	void ScaleMorphResult(nifly::NiShape* shape, const std::string& sliderName, float scaleValue);
+	// Smooths the morph of an outfit shape for a slider. Fully masked vertices keep their morph.
+	// Returns false if the shape has no morph for the slider.
+	bool SmoothSliderDiff(nifly::NiShape* shape, const std::string& sliderName, int iterations, float strength);
 	void MoveVertex(nifly::NiShape* shape, const nifly::Vector3& pos, const int& id);
 	void OffsetShape(nifly::NiShape* shape, const nifly::Vector3& xlate, std::unordered_map<uint16_t, float>* mask = nullptr);
 	void ScaleShape(nifly::NiShape* shape, const nifly::Vector3& scale, std::unordered_map<uint16_t, float>* mask = nullptr);
@@ -479,7 +572,11 @@ public:
 	int LoadReference(
 		const std::string& fileName, const std::string& setName, const std::string& shapeName = "", bool mergeSliders = false, bool mergeZaps = false, bool appendNewSliders = true);
 
-	int LoadFromSliderSet(const std::string& fileName, const std::string& setName, std::vector<std::string>* origShapeOrder = nullptr);
+	// shapeDataPath is the ShapeData folder the set's files are in, the program's own by default
+	int LoadFromSliderSet(const std::string& fileName,
+						  const std::string& setName,
+						  std::vector<std::string>* origShapeOrder = nullptr,
+						  const std::string& shapeDataPath = "");
 	int AddFromSliderSet(const std::string& fileName,
 						 const std::string& setName,
 						 const bool newDataLocal = false,
@@ -532,13 +629,18 @@ public:
 
 	void ChooseClothData(nifly::NifFile& nif);
 	void ChoosePhysicsData(nifly::NifFile& nif);
+	void WriteAnimToNif(nifly::NifFile& nif, const std::string& shapeException = "");
 	void ResetTransforms();
 
 	void CreateSkinning(nifly::NiShape* s);
 	void RemoveSkinning(nifly::NiShape* s);
 	void RemoveSkinning();
 
-	bool CheckForBadBones(bool interactive = true);
+	// Finds bones with inconsistent transforms and recommends a fix for each of them.
+	BadBonesReport FindBadBones();
+	void FixBadBones(const BadBonesReport& report);
+	// Applies the recommended fixes. Returns false if there were no bad bones.
+	bool CheckForBadBones();
 	bool ShapeHasBadBones(nifly::NiShape* s);
 
 	void GetAllPoseTransforms(nifly::NiShape* s, std::vector<nifly::MatTransform>& ts);
@@ -547,6 +649,9 @@ public:
 	void ApplyPoseTransformsToAllShapeGeometry(UndoStateProject& usp);
 
 	int ImportNIF(const std::string& fileName, bool clear = true, const std::string& inOutfitName = "", std::map<std::string, std::string>* renamedShapes = nullptr);
+	// Imports a NIF from a stream, e.g. one read from an archive. "fileName" is
+	// only used for naming, messages and resolving external data.
+	int ImportNIF(std::istream& fileStream, const std::string& fileName, bool clear = true, const std::string& inOutfitName = "", std::map<std::string, std::string>* renamedShapes = nullptr);
 	int ExportNIF(const std::string& fileName, const std::vector<Mesh*>& modMeshes, bool withRef = false, std::optional<bool> useInternalGeom = std::nullopt);
 	int ExportShapeNIF(const std::string& fileName, const std::vector<std::string>& exportShapes, std::optional<bool> useInternalGeom = std::nullopt);
 
@@ -563,7 +668,11 @@ public:
 	// No-op for non-Starfield NIFs.
 	void GenerateStarfieldMeshlets(nifly::NifFile& nif);
 
-	int ImportOBJ(const std::string& fileName, const std::string& shapeName = "", nifly::NiShape* mergeShape = nullptr);
+	int ImportOBJ(const std::string& fileName,
+				  const ObjImportOptions& options,
+				  const std::string& shapeName = "",
+				  nifly::NiShape* mergeShape = nullptr,
+				  const ImportChoices& choices = {});
 	int ExportOBJ(const std::string& fileName,
 				  const std::vector<nifly::NiShape*>& shapes,
 				  bool transToGlobal,
@@ -571,7 +680,11 @@ public:
 				  const nifly::Vector3& offset = nifly::Vector3());
 
 #ifdef USE_FBXSDK
-	int ImportFBX(const std::string& fileName, const std::string& shapeName = "", nifly::NiShape* mergeShape = nullptr);
+	int ImportFBX(const std::string& fileName,
+				  const FBXImportOptions& options,
+				  const std::string& shapeName = "",
+				  nifly::NiShape* mergeShape = nullptr,
+				  const ImportChoices& choices = {});
 	int ExportFBX(const std::string& fileName, const std::vector<nifly::NiShape*>& shapes, bool transToGlobal);
 #endif
 };

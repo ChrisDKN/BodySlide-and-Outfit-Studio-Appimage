@@ -806,8 +806,13 @@
     <ClInclude Include="lib\TinyXML-2\tinyxml2.h" />
     <ClInclude Include="resource.h" />
     <ClInclude Include="src\components\Anim.h" />
+    <ClInclude Include="src\components\ArchiveIndex.h" />
     <ClInclude Include="src\components\Automorph.h" />
+    <ClInclude Include="src\components\StarfieldSpace.h" />
     <ClInclude Include="src\components\ClippingFixer.h" />
+    <ClInclude Include="src\components\MaskOps.h" />
+    <ClInclude Include="src\components\MeshAnalysis.h" />
+    <ClInclude Include="src\components\ClothData.h" />
     <ClInclude Include="src\components\DiffData.h" />
     <ClInclude Include="src\components\Mesh.h" />
     <ClInclude Include="src\components\NormalGenLayers.h" />
@@ -824,11 +829,14 @@
     <ClInclude Include="src\components\UndoState.h" />
     <ClInclude Include="src\components\UndoHistory.h" />
     <ClInclude Include="src\components\WeightNorm.h" />
+    <ClInclude Include="src\components\MaskTransfer.h" />
     <ClInclude Include="src\files\FBXWrangler.h" />
     <ClInclude Include="src\files\GameDataStream.h" />
     <ClInclude Include="src\files\MaterialFile.h" />
     <ClInclude Include="src\files\SFMaterialDatabase.h" />
     <ClInclude Include="src\files\SFMaterialFile.h" />
+    <ClInclude Include="src\files\SFLayeredMaterial.h" />
+    <ClInclude Include="src\files\SFMaterialResolver.h" />
     <ClInclude Include="src\files\SFMaterialGraph.h" />
     <ClInclude Include="src\files\SFResourceHash.h" />
     <ClInclude Include="src\files\EXRImage.h" />
@@ -865,12 +873,19 @@
     <ClInclude Include="src\physics\hdt\hdtVertex.h" />
     <ClInclude Include="src\program\ConvertBodyReferenceDialog.h" />
     <ClInclude Include="src\program\AutomationDialog.h" />
+    <ClInclude Include="src\program\AutomationRunner.h" />
     <ClInclude Include="src\components\Automation.h" />
+    <ClInclude Include="src\components\AutomationJson.h" />
     <ClInclude Include="src\program\EditUV.h" />
     <ClInclude Include="src\program\FBXImportDialog.h" />
     <ClInclude Include="src\program\GroupManager.h" />
     <ClInclude Include="src\program\ObjImportDialog.h" />
     <ClInclude Include="src\program\OutfitProject.h" />
+    <ClInclude Include="src\program\ProjectHost.h" />
+    <ClInclude Include="src\program\ProjectOperations.h" />
+    <ClInclude Include="src\program\BrushStrokeController.h" />
+    <ClInclude Include="src\program\EditorState.h" />
+    <ClInclude Include="src\program\BadBonesDialog.h" />
     <ClInclude Include="src\program\OutfitStudio.h" />
     <ClInclude Include="src\program\PresetSaveDialog.h" />
     <ClInclude Include="src\program\ShapeProperties.h" />
@@ -886,6 +901,7 @@
     <ClInclude Include="src\render\GLShader.h" />
     <ClInclude Include="src\render\GLSurface.h" />
     <ClInclude Include="src\ui\wxBrushSettingsPopup.h" />
+    <ClInclude Include="src\ui\ArchiveBrowser.h" />
     <ClInclude Include="src\ui\WeightCopyDialog.h" />
     <ClInclude Include="src\ui\wxSliderPanel.h" />
     <ClInclude Include="src\ui\wxStateButton.h" />
@@ -901,6 +917,8 @@
     <ClInclude Include="src\utils\StackTrace.h" />
     <ClInclude Include="src\utils\StringStuff.h" />
     <ClInclude Include="src\utils\WxScrollUtil.h" />
+    <ClInclude Include="src\utils\MainThreadDispatcher.h" />
+    <ClInclude Include="src\utils\TargetGame.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="lib\FSEngine\FSBSA.cpp" />
@@ -936,6 +954,8 @@
     <ClCompile Include="src\components\Anim.cpp" />
     <ClCompile Include="src\components\Automorph.cpp" />
     <ClCompile Include="src\components\ClippingFixer.cpp" />
+    <ClCompile Include="src\components\MaskOps.cpp" />
+    <ClCompile Include="src\components\MeshAnalysis.cpp" />
     <ClCompile Include="src\components\DiffData.cpp" />
     <ClCompile Include="src\components\Mesh.cpp" />
     <ClCompile Include="src\components\NormalGenLayers.cpp" />
@@ -953,11 +973,15 @@
     <ClCompile Include="src\components\TweakBrush.cpp" />
     <ClCompile Include="src\components\UndoHistory.cpp" />
     <ClCompile Include="src\components\WeightNorm.cpp" />
+    <ClCompile Include="src\components\MaskTransfer.cpp" />
+    <ClCompile Include="src\components\ClothData.cpp" />
     <ClCompile Include="src\files\FBXWrangler.cpp" />
     <ClCompile Include="src\files\GameDataStream.cpp" />
     <ClCompile Include="src\files\MaterialFile.cpp" />
     <ClCompile Include="src\files\SFMaterialDatabase.cpp" />
     <ClCompile Include="src\files\SFMaterialFile.cpp" />
+    <ClCompile Include="src\files\SFLayeredMaterial.cpp" />
+    <ClCompile Include="src\files\SFMaterialResolver.cpp" />
     <ClCompile Include="src\files\SFMaterialGraph.cpp" />
     <ClCompile Include="src\files\SFResourceHash.cpp" />
     <ClCompile Include="src\files\EXRImage.cpp" />
@@ -986,13 +1010,18 @@
     <ClCompile Include="src\physics\hdt\hdtVertex.cpp" />
     <ClCompile Include="src\program\ConvertBodyReferenceDialog.cpp" />
     <ClCompile Include="src\program\AutomationDialog.cpp" />
-    <ClCompile Include="src\program\AutomationDialogExecute.cpp" />
+    <ClCompile Include="src\program\AutomationRunner.cpp" />
     <ClCompile Include="src\components\Automation.cpp" />
+    <ClCompile Include="src\components\AutomationJson.cpp" />
     <ClCompile Include="src\program\EditUV.cpp" />
     <ClCompile Include="src\program\FBXImportDialog.cpp" />
     <ClCompile Include="src\program\GroupManager.cpp" />
     <ClCompile Include="src\program\ObjImportDialog.cpp" />
     <ClCompile Include="src\program\OutfitProject.cpp" />
+    <ClCompile Include="src\program\ProjectHost.cpp" />
+    <ClCompile Include="src\program\ProjectOperations.cpp" />
+    <ClCompile Include="src\program\BrushStrokeController.cpp" />
+    <ClCompile Include="src\program\BadBonesDialog.cpp" />
     <ClCompile Include="src\program\OutfitStudio.cpp" />
     <ClCompile Include="src\program\PresetSaveDialog.cpp" />
     <ClCompile Include="src\program\ShapeProperties.cpp" />
@@ -1005,9 +1034,12 @@
     <ClCompile Include="src\render\GLHDRiEnvironment.cpp" />
     <ClCompile Include="src\render\GLMaterial.cpp" />
     <ClCompile Include="src\render\GLOffscreenBuffer.cpp" />
+    <ClCompile Include="src\render\MeshBuffers.cpp" />
     <ClCompile Include="src\render\GLShader.cpp" />
     <ClCompile Include="src\render\GLSurface.cpp" />
     <ClCompile Include="src\ui\wxBrushSettingsPopup.cpp" />
+    <ClCompile Include="src\ui\ArchiveBrowser.cpp" />
+    <ClCompile Include="src\components\ArchiveIndex.cpp" />
     <ClCompile Include="src\ui\WeightCopyDialog.cpp" />
     <ClCompile Include="src\ui\wxSliderPanel.cpp" />
     <ClCompile Include="src\ui\wxStateButton.cpp" />
@@ -1021,12 +1053,14 @@
     <ClCompile Include="src\utils\GameUtil.cpp" />
     <ClCompile Include="src\utils\StackTrace.cpp" />
     <ClCompile Include="src\utils\StringStuff.cpp" />
+    <ClCompile Include="src\utils\MainThreadDispatcher.cpp" />
     <ClCompile Include="src\utils\WxBuildConfigCheck.cpp" />
   </ItemGroup>
   <ItemGroup>
     <Xml Include="Config.xml" />
     <Xml Include="res\xrc\SliderDataImport.xrc" />
     <Xml Include="res\xrc\AddProject.xrc" />
+    <Xml Include="res\xrc\ArchiveBrowser.xrc" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

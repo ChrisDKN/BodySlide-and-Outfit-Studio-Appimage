@@ -1325,6 +1325,16 @@
 																								<label>Import...</label>
 																							</object>
 																						</object>
+																						<object class="sizeritem">
+																							<option>0</option>
+																							<flag>wxLEFT|wxBOTTOM|wxEXPAND</flag>
+																							<border>5</border>
+																							<object class="wxButton" name="copyMask">
+																								<size>-1,25</size>
+																								<label>Copy...</label>
+																								<tooltip>Copies the current mask of one shape to other shapes, even if their vertices are different.</tooltip>
+																							</object>
+																						</object>
 																					</object>
 																				</object>
 																			</object>
@@ -2167,6 +2177,10 @@
 			<object class="wxMenuItem" name="fileLoadOutfit">
 				<label>Load Outfit...</label>
 				<help>Load a NIF file as the working outfit, replacing any current outfit objects.</help>
+			</object>
+			<object class="wxMenuItem" name="fileBrowseArchives">
+				<label>Browse Archives...</label>
+				<help>Browse the meshes in the game's BSA/BA2 archives to load or import them.</help>
 			</object>
 			<object class="separator" />
 			<object class="wxMenuItem" name="fileConvBodyRef">

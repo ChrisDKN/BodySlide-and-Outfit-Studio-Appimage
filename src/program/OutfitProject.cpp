@@ -5,6 +5,7 @@ See the included LICENSE file
 
 #include "OutfitProject.h"
 #include "../components/ClippingFixer.h"
+#include "../components/MaskOps.h"
 #include "../components/SliderDataFileUtil.h"
 #include "../components/WeightNorm.h"
 #include "../files/FBXWrangler.h"
@@ -12,10 +13,6 @@ See the included LICENSE file
 #include "../files/ObjFile.h"
 #include "../files/TriFile.h"
 #include "../files/SFMorphFile.h"
-#include "../files/SFMaterialDatabase.h"
-#include "../files/SFMaterialFile.h"
-#include "FBXImportDialog.h"
-#include "ObjImportDialog.h"
 #include "../utils/PlatformUtil.h"
 #include "../utils/StringStuff.h"
 #include "../utils/ProjectUtil.h"
@@ -29,6 +26,8 @@ See the included LICENSE file
 #include <limits>
 #include <regex>
 #include <sstream>
+#include <wx/log.h>
+#include <wx/collpane.h>
 
 extern ConfigurationManager Config;
 
@@ -36,51 +35,18 @@ using namespace nifly;
 
 namespace {
 
-class MaterialPathUtil {
-public:
-	static std::string NormalizeMaterialPath(std::string matFile, const std::string& extension) {
-		matFile = std::regex_replace(matFile, std::regex("\\\\+"), "/");
-		matFile = std::regex_replace(matFile, std::regex("^(.*?)/materials/", std::regex_constants::icase), "materials/");
-		matFile = std::regex_replace(matFile, std::regex("^/+"), "");
+// Cloth is told apart by the bones an outfit adds to the reference skeleton
+bool IsSkeletonBone(const std::string& bone) {
+	return AnimSkeleton::getInstance().GetBonePtr(bone, false) != nullptr;
+}
 
-		if (!StartsWithInsensitive(matFile, "materials/"))
-			matFile = "materials/" + matFile;
+// Uses the given answer to an import question, or asks the host with "yes" as the default.
+bool AskImportChoice(IProjectHost& host, const std::optional<bool>& choice, const wxString& msg, const wxString& title) {
+	if (choice)
+		return *choice;
 
-		if (!HasExtensionInsensitive(matFile, extension))
-			matFile += extension;
-
-		return matFile;
-	}
-
-	static std::string NormalizeTexturePath(std::string textureFile) {
-		textureFile = std::regex_replace(textureFile, std::regex("\\\\+"), "/");
-		textureFile = std::regex_replace(textureFile, std::regex("^(.*?)/textures/", std::regex_constants::icase), "");
-		textureFile = std::regex_replace(textureFile, std::regex("^/+"), "");
-
-		if (!StartsWithInsensitive(textureFile, "textures/"))
-			textureFile = "textures/" + textureFile;
-
-		return textureFile;
-	}
-
-private:
-	static bool HasExtensionInsensitive(const std::string& path, const std::string& extension) {
-		if (extension.empty())
-			return true;
-
-		if (path.length() < extension.length())
-			return false;
-
-		return StringsEqualInsens(path.substr(path.length() - extension.length()).c_str(), extension.c_str());
-	}
-
-	static bool StartsWithInsensitive(const std::string& path, const std::string& prefix) {
-		if (path.length() < prefix.length())
-			return false;
-
-		return StringsEqualInsens(path.substr(0, prefix.length()).c_str(), prefix.c_str());
-	}
-};
+	return host.Ask(msg, title, false, HostAnswer::Yes) == HostAnswer::Yes;
+}
 
 class ArchiveMaterialLoader {
 public:
@@ -98,40 +64,6 @@ public:
 		}
 
 		return false;
-	}
-
-	static bool ReadSFMaterialFile(const std::string& matFile, std::vector<std::string>& texFiles, size_t numTextures) {
-		wxMemoryBuffer data;
-		if (!ReadFile(matFile, data))
-			return false;
-
-		std::string content(static_cast<const char*>(data.GetData()), data.GetDataLen());
-		std::istringstream contentStream(content, std::istringstream::binary);
-		SFMaterialFile sfMat(contentStream);
-		if (sfMat.Failed())
-			return false;
-
-		texFiles = sfMat.GetTextureFiles(numTextures);
-		return true;
-	}
-
-	static std::vector<std::string> FindAllCdbPaths() {
-		std::vector<std::string> cdbPaths;
-		std::set<std::string> seen;
-
-		for (FSArchiveFile* archive : FSManager::archiveList()) {
-			if (!archive)
-				continue;
-
-			std::vector<std::string> matches;
-			archive->findFilesBySuffix("materials/", ".cdb", matches);
-			for (const auto& match : matches) {
-				if (seen.insert(match).second)
-					cdbPaths.push_back(match);
-			}
-		}
-
-		return cdbPaths;
 	}
 };
 
@@ -352,20 +284,69 @@ void RemapExtraDataStrings(NifFile& nif, NiExtraData* extraData) {
 
 }
 
-OutfitProject::OutfitProject(OutfitStudioFrame* inOwner) {
-	owner = inOwner;
+OutfitProject::OutfitProject(IProjectHost* inHost, bool loadSkeleton) {
+	host = inHost;
+	if (!host) {
+		ownHost = std::make_unique<NonInteractiveHost>();
+		host = ownHost.get();
+	}
+
 	workAnim.SetRefNif(&workNif);
 
-	LoadDefaultSkeletonReference();
+	if (loadSkeleton)
+		LoadDefaultSkeletonReference();
 
 	auto targetGame = (TargetGame)Config.GetIntValue("TargetGame");
 	if (targetGame == SKYRIM || targetGame == SKYRIMSE || targetGame == SKYRIMVR)
 		mGenWeights = true;
 }
 
+std::unique_ptr<OutfitProject::Snapshot> OutfitProject::CaptureSnapshot() {
+	auto snapshot = std::make_unique<Snapshot>();
+	snapshot->workNif = workNif;
+	snapshot->workAnim = workAnim;
+	snapshot->baseDiffData = baseDiffData;
+	morpher.SaveResults(snapshot->morphResults, snapshot->morphDataNames);
+	snapshot->activeSet = activeSet;
+	snapshot->outfitName = outfitName;
+	snapshot->baseShapeName = baseShape ? baseShape->name.get() : "";
+	snapshot->refProjectFile = mRefProjectFile;
+	snapshot->refProjectName = mRefProjectName;
+	snapshot->refShapeName = mRefShapeName;
+	snapshot->shapeRefSources = shapeRefSources;
+	snapshot->shapeTextures = shapeTextures;
+	snapshot->shapeMaterialFiles = shapeMaterialFiles;
+	snapshot->shapeSFMaterials = shapeSFMaterials;
+	snapshot->shapePhysicsFiles = shapePhysicsFiles;
+	snapshot->clothSources = clothData.GetAllShapeSources();
+	return snapshot;
+}
+
+void OutfitProject::RestoreSnapshot(const Snapshot& snapshot) {
+	morpher.UnlinkRefDiffData();
+	morpher.ClearProximityCache();
+
+	workNif = snapshot.workNif;
+	workAnim = snapshot.workAnim;
+	workAnim.SetRefNif(&workNif);
+	baseDiffData = snapshot.baseDiffData;
+	morpher.RestoreResults(snapshot.morphResults, snapshot.morphDataNames);
+	activeSet = snapshot.activeSet;
+	outfitName = snapshot.outfitName;
+	baseShape = snapshot.baseShapeName.empty() ? nullptr : workNif.FindBlockByName<NiShape>(snapshot.baseShapeName);
+	mRefProjectFile = snapshot.refProjectFile;
+	mRefProjectName = snapshot.refProjectName;
+	mRefShapeName = snapshot.refShapeName;
+	shapeRefSources = snapshot.shapeRefSources;
+	shapeTextures = snapshot.shapeTextures;
+	shapeMaterialFiles = snapshot.shapeMaterialFiles;
+	shapeSFMaterials = snapshot.shapeSFMaterials;
+	shapePhysicsFiles = snapshot.shapePhysicsFiles;
+	clothData.SetAllShapeSources(snapshot.clothSources);
+}
+
 void OutfitProject::UpdateProgress(int val, const wxString& msg) {
-	if (owner)
-		owner->UpdateProgress(val, msg);
+	host->UpdateProgress(val, msg);
 }
 
 OutfitProject::~OutfitProject() {}
@@ -423,6 +404,8 @@ std::string OutfitProject::Save(const wxFileName& sliderSetFile,
 
 	if (ssFileName.IsRelative())
 		ssFileName.MakeAbsolute(wxString::FromUTF8(ProjectUtil::GetProjectPath()));
+
+	std::string prevOSDFileName = ProjectOSDFileName();
 
 	mFileName = ssFileName.GetFullPath();
 	mOutfitName = wxString::FromUTF8(outfit);
@@ -489,13 +472,12 @@ std::string OutfitProject::Save(const wxFileName& sliderSetFile,
 		UpdateProgress(prog += step, _("Adding outfit shapes..."));
 	}
 
-	std::string osdFileName = baseFile.substr(0, baseFile.find_last_of('.')) + ".osd";
+	std::string osdFileName = ProjectOSDFileName();
 
 	if (activeSet.size() > 0) {
 		// Copy the reference slider info and add the outfit data to them.
 		std::string targ;
 		std::string targSlider;
-		std::string targSliderData;
 
 		prog = 10;
 		step = 20 / activeSet.size();
@@ -505,25 +487,21 @@ std::string OutfitProject::Save(const wxFileName& sliderSetFile,
 			size_t id = outSet.CopySlider(&activeSet[i]);
 			outSet[id].Clear();
 
+			auto addDataFile = [&](const std::string& shapeName, const bool isBaseShape, const bool hasDiff) {
+				const DiffInfo* dataFile = activeSet[i].GetDataFile(targSlider);
+				if (KeepSliderDataLink(dataFile, shapeName, isBaseShape, hasDiff, osdFileName, prevOSDFileName))
+					outSet[id].AddDataFile(targ, targSlider, dataFile->fileName, dataFile->bLocal);
+				else if (hasDiff)
+					outSet[id].AddDataFile(targ, targSlider, osdFileName + PathSepStr + targSlider);
+			};
+
 			if (copyRef && baseShape) {
 				std::string baseShapeName = baseShape->name.get();
 				targ = ShapeToTarget(baseShapeName);
 				targSlider = activeSet[i].TargetDataName(targ);
-				bool hasBaseDiff = false;
 				if (!targSlider.empty()) {
 					TargetDataDiffs* baseDiff = baseDiffData.GetDiffSet(targSlider);
-					hasBaseDiff = baseDiff && !baseDiff->empty();
-				}
-
-				if (hasBaseDiff || (!targSlider.empty() && !activeSet[i].IsLocalData(targSlider))) {
-					if (hasBaseDiff && activeSet[i].IsLocalData(targSlider)) {
-						targSliderData = osdFileName + PathSepStr + targSlider;
-						outSet[id].AddDataFile(targ, targSlider, targSliderData);
-					}
-					else {
-						targSliderData = activeSet[i].DataFileName(targSlider);
-						outSet[id].AddDataFile(targ, targSlider, targSliderData, false);
-					}
+					addDataFile(baseShapeName, true, baseDiff && !baseDiff->empty());
 				}
 			}
 
@@ -534,33 +512,17 @@ std::string OutfitProject::Save(const wxFileName& sliderSetFile,
 				std::string shapeName = s->name.get();
 				targ = ShapeToTarget(shapeName);
 				targSlider = activeSet[i].TargetDataName(targ);
-				bool hasDataFile = !targSlider.empty();
 				if (targSlider.empty())
 					targSlider = targ + outSet[i].name;
 
-				bool hasResultDiff = morpher.GetResultDiffSize(targ, activeSet[i].name) > 0;
-				bool hasExternalData = hasDataFile && !activeSet[i].IsLocalData(targSlider);
-
-				if (hasResultDiff || hasExternalData) {
-					std::vector<std::string> shapeDataFolders = activeSet.GetShapeDataFolders(shapeName);
-					bool isDefaultDataFolder = shapeDataFolders.size() == 1 && shapeDataFolders.front() == activeSet.GetDefaultDataFolder();
-
-					if (hasResultDiff && (isDefaultDataFolder || !hasDataFile || activeSet[i].IsLocalData(targSlider))) {
-						targSliderData = osdFileName + PathSepStr + targSlider;
-						outSet[i].AddDataFile(targ, targSlider, targSliderData);
-					}
-					else {
-						targSliderData = activeSet[i].DataFileName(targSlider);
-						outSet[i].AddDataFile(targ, targSlider, targSliderData, false);
-					}
-				}
+				addDataFile(shapeName, false, morpher.GetResultDiffSize(targ, activeSet[i].name) > 0);
 			}
 			UpdateProgress(prog += step, _("Calculating slider data..."));
 		}
 	}
 
 	std::string saveDataPath = ProjectUtil::GetProjectPath() + PathSepStr + "ShapeData" + PathSepStr + mDataDir.ToUTF8().data();
-	SaveSliderData(saveDataPath + PathSepStr + osdFileName, copyRef);
+	SaveSliderData(saveDataPath + PathSepStr + osdFileName, copyRef, osdFileName, prevOSDFileName);
 
 	prog = 60;
 	UpdateProgress(prog, _("Creating slider set file..."));
@@ -590,25 +552,26 @@ std::string OutfitProject::Save(const wxFileName& sliderSetFile,
 
 	if (workNif.IsValid()) {
 		workAnim.CleanupBones();
-		owner->UpdateAnimationGUI();
+		host->OnAnimationChanged();
 
 		NifFile clone(workNif);
-		ChooseClothData(clone);
 		ChoosePhysicsData(clone);
 
 		if (!copyRef && baseShape) {
 			std::string baseShapeName = baseShape->name.get();
 			auto shape = clone.FindBlockByName<NiShape>(baseShapeName);
 			clone.DeleteShape(shape);
-			workAnim.WriteToNif(&clone, baseShapeName);
+			WriteAnimToNif(clone, baseShapeName);
 		}
 		else
-			workAnim.WriteToNif(&clone);
+			WriteAnimToNif(clone);
+
+		ChooseClothData(clone);
 
 		for (auto& s : clone.GetShapes())
 			clone.UpdateSkinPartitions(s);
 
-		clone.SetShapeOrder(owner->GetShapeList());
+		clone.SetShapeOrder(GetShapeOrder());
 		clone.GetHeader().SetExportInfo("Exported using Outfit Studio.");
 
 		// Project ShapeData NIFs always use internal geometry for simplicity
@@ -623,12 +586,12 @@ std::string OutfitProject::Save(const wxFileName& sliderSetFile,
 		}
 	}
 
-	owner->ShowPartition();
+	host->OnPartitionsChanged();
 	UpdateProgress(100, _("Finished"));
 	return errmsg;
 }
 
-bool OutfitProject::SaveSliderData(const std::string& fileName, bool copyRef) {
+bool OutfitProject::SaveSliderData(const std::string& fileName, bool copyRef, const std::string& osdFileName, const std::string& prevOSDFileName) {
 	auto shapes = workNif.GetShapes();
 
 	if (activeSet.size() > 0) {
@@ -644,12 +607,10 @@ bool OutfitProject::SaveSliderData(const std::string& fileName, bool copyRef) {
 				std::string baseShapeName = baseShape->name.get();
 				targ = ShapeToTarget(baseShapeName);
 				targSlider = activeSet[i].TargetDataName(targ);
-				if (baseDiffData.GetDiffSet(targSlider) && baseDiffData.GetDiffSet(targSlider)->size() > 0) {
-					if (activeSet[i].IsLocalData(targSlider)) {
-						std::unordered_map<uint16_t, Vector3>* diff = baseDiffData.GetDiffSet(targSlider);
-						osdDiffs.LoadSet(targSlider, targ, *diff);
-						osdNames[fileName][targSlider] = targ;
-					}
+				std::unordered_map<uint16_t, Vector3>* diff = baseDiffData.GetDiffSet(targSlider);
+				if (diff && !diff->empty() && !KeepSliderDataLink(activeSet[i].GetDataFile(targSlider), baseShapeName, true, true, osdFileName, prevOSDFileName)) {
+					osdDiffs.LoadSet(targSlider, targ, *diff);
+					osdNames[fileName][targSlider] = targ;
 				}
 			}
 
@@ -663,16 +624,12 @@ bool OutfitProject::SaveSliderData(const std::string& fileName, bool copyRef) {
 				if (targSlider.empty())
 					targSlider = targ + activeSet[i].name;
 
-				if (morpher.GetResultDiffSize(targ, activeSet[i].name) > 0) {
-					std::vector<std::string> shapeDataFolders = activeSet.GetShapeDataFolders(shapeName);
-					bool isDefaultDataFolder = shapeDataFolders.size() == 1 && shapeDataFolders.front() == activeSet.GetDefaultDataFolder();
-
-					if (isDefaultDataFolder || activeSet[i].IsLocalData(targSlider)) {
-						std::unordered_map<uint16_t, Vector3> diff;
-						morpher.GetRawResultDiff(targ, activeSet[i].name, diff);
-						osdDiffs.LoadSet(targSlider, targ, diff);
-						osdNames[fileName][targSlider] = targ;
-					}
+				if (morpher.GetResultDiffSize(targ, activeSet[i].name) > 0
+					&& !KeepSliderDataLink(activeSet[i].GetDataFile(targSlider), shapeName, false, true, osdFileName, prevOSDFileName)) {
+					std::unordered_map<uint16_t, Vector3> diff;
+					morpher.GetRawResultDiff(targ, activeSet[i].name, diff);
+					osdDiffs.LoadSet(targSlider, targ, diff);
+					osdNames[fileName][targSlider] = targ;
 				}
 			}
 		}
@@ -682,6 +639,76 @@ bool OutfitProject::SaveSliderData(const std::string& fileName, bool copyRef) {
 	}
 
 	return true;
+}
+
+std::string OutfitProject::ProjectOSDFileName() {
+	std::string baseFile{mBaseFile.ToUTF8()};
+	if (baseFile.empty())
+		return "";
+
+	return baseFile.substr(0, baseFile.find_last_of('.')) + ".osd";
+}
+
+bool OutfitProject::SliderDataIsLinked(const DiffInfo& dataFile) {
+	if (!dataFile.bLocal || SliderDataFileIsBSD(dataFile.fileName))
+		return false;
+
+	std::string projectOSDFileName = ProjectOSDFileName();
+	std::string osdFileName;
+	std::string dataNameInFile;
+	return !projectOSDFileName.empty() && SplitSliderDataFileName(dataFile.fileName, osdFileName, dataNameInFile)
+		&& !StringsEqualInsens(osdFileName.c_str(), projectOSDFileName.c_str());
+}
+
+void OutfitProject::UnlinkSliderData(DiffInfo& dataFile) {
+	std::string projectOSDFileName = ProjectOSDFileName();
+	std::string osdFileName;
+	std::string dataNameInFile;
+	if (SliderDataFileIsBSD(dataFile.fileName) || !SplitSliderDataFileName(dataFile.fileName, osdFileName, dataNameInFile)
+		|| StringsEqualInsens(osdFileName.c_str(), projectOSDFileName.c_str()))
+		return;
+
+	// Point to the project's own file, the data is moved there on save
+	if (projectOSDFileName.empty())
+		dataFile.fileName = dataFile.dataName;
+	else
+		dataFile.fileName = projectOSDFileName + PathSepStr + dataFile.dataName;
+}
+
+bool OutfitProject::KeepSliderDataLink(const DiffInfo* dataFile,
+									   const std::string& shapeName,
+									   const bool isBaseShape,
+									   const bool hasDiff,
+									   const std::string& osdFileName,
+									   const std::string& prevOSDFileName) {
+	if (!dataFile)
+		return false;
+
+	if (!dataFile->bLocal) {
+		// Reference data, external data outside of the default data folder and external data that wasn't loaded keep their link
+		std::vector<std::string> shapeDataFolders = activeSet.GetShapeDataFolders(shapeName);
+		bool isDefaultDataFolder = shapeDataFolders.size() == 1 && shapeDataFolders.front() == activeSet.GetDefaultDataFolder();
+		if (isBaseShape || !isDefaultDataFolder || !hasDiff)
+			return true;
+	}
+
+	if (osdFileName.empty() || SliderDataFileIsBSD(dataFile->fileName))
+		return false;
+
+	// The data folder changes, so links within it can't be kept
+	if (activeSet.GetDefaultDataFolder() != mDataDir.ToUTF8().data())
+		return false;
+
+	std::string dataOSDFileName;
+	std::string dataNameInFile;
+	if (!SplitSliderDataFileName(dataFile->fileName, dataOSDFileName, dataNameInFile))
+		return false;
+
+	if (StringsEqualInsens(dataOSDFileName.c_str(), osdFileName.c_str()) || StringsEqualInsens(dataOSDFileName.c_str(), prevOSDFileName.c_str()))
+		return false;
+
+	// Data in another project's .osd file of the data folder keeps its link, unless it was merged from a project in another folder
+	return activeSet.ResolveSliderDataFile(*dataFile).resolved;
 }
 
 bool OutfitProject::ShapeSliderDataIsLocalOnly(const std::string& shapeName) {
@@ -696,9 +723,26 @@ bool OutfitProject::ShapeSliderDataIsLocalOnly(const std::string& shapeName) {
 	return true;
 }
 
+bool OutfitProject::GetShapeReferenceSource(const std::string& shapeName, std::string& outProjectFile, std::string& outProjectName) const {
+	auto it = shapeRefSources.find(shapeName);
+	if (it == shapeRefSources.end()) {
+		outProjectFile.clear();
+		outProjectName.clear();
+		return false;
+	}
+
+	outProjectFile = it->second.projectFile;
+	outProjectName = it->second.projectName;
+	return true;
+}
+
+void OutfitProject::SetShapeReferenceSource(const std::string& shapeName, const std::string& projectFile, const std::string& projectName) {
+	shapeRefSources[shapeName] = {projectFile, projectName};
+}
+
 void OutfitProject::SetBaseShape(NiShape* shape, const bool moveData) {
-	if (owner && baseShape && baseShape != shape && (!mRefProjectFile.empty() || !mRefProjectName.empty()))
-		owner->SetShapeReferenceSource(baseShape, mRefProjectFile, mRefProjectName);
+	if (baseShape && baseShape != shape && (!mRefProjectFile.empty() || !mRefProjectName.empty()))
+		SetShapeReferenceSource(baseShape->name.get(), mRefProjectFile, mRefProjectName);
 
 	if (moveData) {
 		if (baseShape != shape) {
@@ -753,7 +797,7 @@ void OutfitProject::SetBaseShape(NiShape* shape, const bool moveData) {
 	if (shape) {
 		std::string refProjectFile;
 		std::string refProjectName;
-		if (owner && owner->GetShapeReferenceSource(shape, refProjectFile, refProjectName)) {
+		if (GetShapeReferenceSource(shape->name.get(), refProjectFile, refProjectName)) {
 			mRefProjectFile = refProjectFile;
 			mRefProjectName = refProjectName;
 		}
@@ -765,11 +809,10 @@ void OutfitProject::SetBaseShape(NiShape* shape, const bool moveData) {
 		if (ShapeSliderDataIsLocalOnly(shape->name.get())) {
 			mRefProjectFile.clear();
 			mRefProjectName.clear();
-			if (owner)
-				owner->SetShapeReferenceSource(shape, "", "");
+			SetShapeReferenceSource(shape->name.get(), "", "");
 		}
-		else if (owner)
-			owner->SetShapeReferenceSource(shape, mRefProjectFile, mRefProjectName);
+		else
+			SetShapeReferenceSource(shape->name.get(), mRefProjectFile, mRefProjectName);
 
 		mRefShapeName = shape->name.get();
 	}
@@ -1147,7 +1190,8 @@ void OutfitProject::GetSliderDataLocations(std::vector<SliderDataLocation>& outL
 			location.fileName = dataFile.fileName;
 			location.dataFileName = resolution.dataFileName;
 			location.dataNameInFile = resolution.dataNameInFile;
-			location.local = dataFile.bLocal;
+			location.linked = SliderDataIsLinked(dataFile);
+			location.local = dataFile.bLocal && !location.linked;
 			location.resolved = resolution.resolved;
 			location.isBSD = resolution.isBSD;
 			location.resolvedPath = resolution.resolvedPath;
@@ -1171,7 +1215,7 @@ bool OutfitProject::SliderDataIsExternal(const std::string& sliderName, NiShape*
 		return false;
 
 	for (auto& dataFile : activeSet[sliderIndex].dataFiles)
-		if (dataFile.targetName == target && !dataFile.bLocal)
+		if (dataFile.targetName == target && (!dataFile.bLocal || SliderDataIsLinked(dataFile)))
 			return true;
 
 	return false;
@@ -1191,8 +1235,11 @@ std::string OutfitProject::EnsureSliderDataLocal(const std::string& sliderName, 
 		dataName = target + sliderName;
 		activeSet[sliderIndex].AddDataFile(target, dataName, dataName);
 	}
-	else
+	else {
 		activeSet[sliderIndex].SetLocalData(dataName);
+		if (DiffInfo* dataFile = activeSet[sliderIndex].GetDataFile(dataName))
+			UnlinkSliderData(*dataFile);
+	}
 
 	if (!activeSet.TargetHasExternalData(target))
 		activeSet.ClearLocalOnlyDataFolders();
@@ -1222,6 +1269,7 @@ bool OutfitProject::SetSliderDataLocal(const size_t sliderIndex, const size_t da
 
 	std::string targetName = dataFile->targetName;
 	activeSet.SetSliderDataFileLocal(sliderIndex, dataIndex, true);
+	UnlinkSliderData(*dataFile);
 	if (!activeSet.TargetHasExternalData(targetName))
 		activeSet.ClearLocalOnlyDataFolders();
 
@@ -1597,7 +1645,7 @@ void OutfitProject::NegateSlider(const std::string& sliderName, NiShape* shape) 
 }
 
 void OutfitProject::MaskAffected(const std::string& sliderName, NiShape* shape) {
-	Mesh* m = owner->glView->GetMesh(shape->name.get());
+	Mesh* m = host->GetShapeMesh(shape->name.get());
 	if (!m)
 		return;
 
@@ -1835,8 +1883,15 @@ bool OutfitProject::WriteSFMorphs(nifly::NiShape* shape, const std::string& morp
 
 	morphFile.SetVertexCount(shapeVertCount);
 
+	SFMorphNormalSettings normalSettings;
+	normalSettings.smoothSeamNormals = activeSet.GetSmoothSeamNormals(shapeName);
+	normalSettings.smoothSeamNormalsAngle = activeSet.GetSmoothSeamNormalsAngle(shapeName);
+	normalSettings.lockNormals = activeSet.GetLockNormals(shapeName);
+	const SFMorphShape morphShape = SFMorphShape::FromShape(workNif, shape, normalSettings);
+
 	for (size_t s = 0; s < activeSet.size(); s++) {
-		if (!activeSet[s].bClamp && !activeSet[s].bZap) {
+		// morph.dat has no UV morphs
+		if (!activeSet[s].bClamp && !activeSet[s].bZap && !activeSet[s].bUV) {
 			std::string morphName = activeSet[s].name;
 			std::unordered_map<uint16_t, Vector3> morphOffsets;
 
@@ -1861,61 +1916,9 @@ bool OutfitProject::WriteSFMorphs(nifly::NiShape* shape, const std::string& morp
 				i++;
 			}
 
-			if (morphOffsets.size() > 0) {
-				std::unordered_map<uint16_t, nifly::Vector3> morphNormals;
-				std::unordered_map<uint16_t, nifly::Vector3> morphTangents;
-
-				std::vector<Vector3> shapeVerts;
-				std::vector<Vector2> shapeUVs;
-				std::vector<Triangle> shapeTris;
-				if (workNif.GetVertsForShape(shape, shapeVerts) && workNif.GetUvsForShape(shape, shapeUVs) && shape->GetTriangles(shapeTris)) {
-					// Apply diff to base positions
-					if (shapeVerts.size() == diffs.size()) {
-						for (int v = 0; v < shapeVertCount; v++)
-							shapeVerts[v] += diffs[v];
-					}
-
-					// Use temporary mesh to calculate normals and tangents for the morph
-					// TODO: Allow storing these normals and importing custom normals for a slider?
-					Mesh tmpMesh{};
-					tmpMesh.nVerts = static_cast<int>(shapeVerts.size());
-					tmpMesh.nTris = static_cast<int>(shapeTris.size());
-
-					if (tmpMesh.nVerts > 0) {
-						tmpMesh.verts = std::make_unique<Vector3[]>(tmpMesh.nVerts);
-						tmpMesh.norms = std::make_unique<Vector3[]>(tmpMesh.nVerts);
-						tmpMesh.tangents = std::make_unique<Vector3[]>(tmpMesh.nVerts);
-						tmpMesh.bitangents = std::make_unique<Vector3[]>(tmpMesh.nVerts);
-						tmpMesh.texcoord = std::make_unique<Vector2[]>(tmpMesh.nVerts);
-					}
-
-					if (tmpMesh.nTris > 0)
-						tmpMesh.tris = std::make_unique<Triangle[]>(tmpMesh.nTris);
-
-					for (int v = 0; v < tmpMesh.nVerts; v++)
-						tmpMesh.verts[v] = Mesh::TransformPosNifToMesh(shapeVerts[v]);
-
-					if (!shapeUVs.empty()) {
-						for (int v = 0; v < tmpMesh.nVerts; v++) {
-							tmpMesh.texcoord[v].u = shapeUVs[v].u;
-							tmpMesh.texcoord[v].v = shapeUVs[v].v;
-						}
-					}
-
-					for (int t = 0; t < tmpMesh.nTris; t++)
-						tmpMesh.tris[t] = shapeTris[t];
-
-					tmpMesh.SmoothNormals();
-
-					for (int v = 0; v < tmpMesh.nVerts; v++) {
-						morphNormals[v] = Mesh::TransformDirMeshToNif(tmpMesh.norms[v]);
-						morphTangents[v] = Mesh::TransformDirMeshToNif(tmpMesh.tangents[v]);
-					}
-				}
-
-				// TODO: Store and pass target vertex colors?
-				morphFile.AddMorph(morphName, morphOffsets, {}, morphNormals, morphTangents);
-			}
+			// TODO: Allow storing custom normals for a slider?
+			if (morphOffsets.size() > 0)
+				morphShape.AddMorph(morphFile, morphName, morphOffsets);
 		}
 	}
 
@@ -2342,6 +2345,14 @@ bool OutfitProject::GetShapeMaterialFile(NiShape* shape, MaterialFile& outMatFil
 	return false;
 }
 
+std::shared_ptr<const SFLayeredMaterial> OutfitProject::GetShapeSFMaterial(NiShape* shape) {
+	auto material = shapeSFMaterials.find(shape->name.get());
+	if (material != shapeSFMaterials.end())
+		return material->second;
+
+	return nullptr;
+}
+
 void OutfitProject::SetTextures() {
 	for (auto& s : workNif.GetShapes())
 		SetTextures(s);
@@ -2387,40 +2398,25 @@ void OutfitProject::SetTextures(NiShape* shape, const std::vector<std::string>& 
 		}
 
 		shapeMaterialFiles.erase(shapeName);
+		shapeSFMaterials.erase(shapeName);
 
 		MaterialFile mat(MaterialFile::BGSM);
 		if (hasMat) {
 			if (hasSFMat) {
-				matFile = MaterialPathUtil::NormalizeMaterialPath(matFile, ".mat");
+				SFLayeredMaterial sfMat;
+				if (sfMaterialResolver.Resolve(matFile, texturesDir, sfMat)) {
+					texFiles = sfMat.GetPrimaryTextureFiles(MAX_TEXTURE_PATHS);
 
-				SFMaterialFile sfMat(texturesDir + matFile);
-				if (!sfMat.Failed()) {
-					texFiles = sfMat.GetTextureFiles(MAX_TEXTURE_PATHS);
+					sfMat.ResolveTexturePaths([&texturesDir](const std::string& texFile) { return texturesDir + texFile; });
+					shapeSFMaterials[shapeName] = std::make_shared<const SFLayeredMaterial>(std::move(sfMat));
 				}
-				else {
-					bool resolvedFromArchive = ArchiveMaterialLoader::ReadSFMaterialFile(matFile, texFiles, MAX_TEXTURE_PATHS);
-					bool resolvedFromCdb = false;
-
-					if (!resolvedFromArchive) {
-						std::string materialJson;
-						if (GetSFMaterialJSON(matFile, materialJson)) {
-							std::istringstream materialStream(materialJson);
-							SFMaterialFile cdbMat(materialStream);
-							if (!cdbMat.Failed()) {
-								texFiles = cdbMat.GetTextureFiles(MAX_TEXTURE_PATHS);
-								resolvedFromCdb = true;
-							}
-						}
-					}
-
-					if (!resolvedFromArchive && !resolvedFromCdb && shader) {
-						for (int i = 0; i < MAX_TEXTURE_PATHS; i++)
-							workNif.GetTextureSlot(shape, texFiles[i], i);
-					}
+				else if (shader) {
+					for (int i = 0; i < MAX_TEXTURE_PATHS; i++)
+						workNif.GetTextureSlot(shape, texFiles[i], i);
 				}
 			}
 			else {
-				matFile = MaterialPathUtil::NormalizeMaterialPath(matFile, "");
+				matFile = SFMaterialResolver::NormalizeMaterialPath(matFile, "");
 
 				// Attempt to read loose material file
 				mat = MaterialFile(texturesDir + matFile);
@@ -2468,14 +2464,33 @@ void OutfitProject::SetTextures(NiShape* shape, const std::vector<std::string>& 
 
 		for (int i = 0; i < MAX_TEXTURE_PATHS; i++) {
 			if (!texFiles[i].empty()) {
-				texFiles[i] = texturesDir + MaterialPathUtil::NormalizeTexturePath(texFiles[i]);
+				texFiles[i] = texturesDir + SFMaterialResolver::NormalizeTexturePath(texFiles[i]);
 			}
 		}
 
 		shapeTextures[shapeName] = texFiles;
 	}
-	else
+	else {
 		shapeTextures[shapeName] = textureFiles;
+
+		// Textures picked by hand replace the ones the first layer of a Starfield material renders
+		// with, and leave the rest of the material as it was
+		if (workNif.GetHeader().GetVersion().IsSF()) {
+			SFLayeredMaterial sfMat;
+			auto existing = shapeSFMaterials.find(shapeName);
+			if (existing != shapeSFMaterials.end() && existing->second)
+				sfMat = *existing->second;
+
+			if (sfMat.layers.empty())
+				sfMat.layers.emplace_back();
+
+			auto& layerFiles = sfMat.layers[0].textureSet.files;
+			for (size_t i = 0; i < std::min<size_t>(textureFiles.size(), 8); i++)
+				layerFiles[i] = textureFiles[i];
+
+			shapeSFMaterials[shapeName] = std::make_shared<const SFLayeredMaterial>(std::move(sfMat));
+		}
+	}
 }
 
 bool OutfitProject::IsValidShape(const std::string& shapeName) {
@@ -2628,6 +2643,31 @@ void OutfitProject::ScaleMorphResult(NiShape* shape, const std::string& sliderNa
 		morpher.ScaleResultDiff(target, sliderName, scaleValue);
 }
 
+bool OutfitProject::SmoothSliderDiff(NiShape* shape, const std::string& sliderName, int iterations, float strength) {
+	if (!shape || IsBaseShape(shape) || !ValidSlider(sliderName))
+		return false;
+
+	if (baseShape)
+		InitConform();
+	else
+		morpher.SourceShapesFromNif(workNif, &workAnim);
+
+	std::string shapeName = shape->name.get();
+	if (Mesh* m = host->GetShapeMesh(shapeName))
+		morpher.CopyMeshMask(m, shapeName);
+
+	std::string target = SliderDataTargetForShape(shape);
+	if (morpher.GetResultDiffSize(target, sliderName) == 0) {
+		morpher.UnlinkRefDiffData();
+		return false;
+	}
+
+	morpher.SmoothResultDiff(shapeName, sliderName, target, iterations, strength);
+	morpher.UnlinkRefDiffData();
+	EnsureSliderDataLocal(sliderName, shape);
+	return true;
+}
+
 void OutfitProject::MoveVertex(NiShape* shape, const Vector3& pos, const int& id) {
 	workNif.MoveVertex(shape, pos, id);
 }
@@ -2755,7 +2795,8 @@ void OutfitProject::CopyBoneWeights(NiShape* shape,
 	morpher.LinkRefDiffData(&dds);
 
 	std::unordered_map<uint16_t, float> refMask;
-	owner->glView->GetShapeMask(refMask, baseShapeName);
+	if (Mesh* refMesh = host->GetShapeMesh(baseShapeName))
+		refMask = MaskOps::GetMasked(*refMesh);
 
 	std::set<uint16_t> refMaskIndices;
 	for (auto& m : refMask)
@@ -2770,6 +2811,7 @@ void OutfitProject::CopyBoneWeights(NiShape* shape,
 
 	for (int bi = 0; bi < nCopyBones; ++bi) {
 		const std::string& boneName = boneList[bi];
+		uss.boneWeights[bi].skinToBone = workAnim.GetMissingBoneTransformForCopy(baseShapeName, shapeName, boneName);
 		auto& ubw = uss.boneWeights[bi].weights;
 		// Zero out unmasked weights
 		auto weights = workAnim.GetWeightsPtr(shapeName, boneName);
@@ -2860,7 +2902,7 @@ void OutfitProject::TransferSelectedWeights(NiShape* shape, std::unordered_map<u
 				weights[w.first] = w.second;
 		}
 
-		workAnim.AddShapeBone(shapeName, boneName);
+		workAnim.AddShapeBone(shapeName, boneName, workAnim.GetMissingBoneTransformForCopy(baseShapeName, shapeName, boneName));
 		workAnim.SetWeights(shapeName, boneName, weights);
 		UpdateProgress(prog += step, "");
 	}
@@ -2897,7 +2939,7 @@ bool OutfitProject::HasUnweighted(std::vector<std::string>* shapeNames) {
 		}
 
 		bool shapeUnweighted = false;
-		Mesh* m = owner->glView->GetMesh(shapeName);
+		Mesh* m = host->GetShapeMesh(shapeName);
 		if (m) {
 			for (auto& i : influences) {
 				if (i.second == 0) {
@@ -3091,12 +3133,12 @@ int OutfitProject::LoadReferenceTemplate(
 	const std::string& sourceFile, const std::string& set, const std::string& shape, bool loadAll, bool mergeSliders, bool mergeZaps, bool appendNewSliders) {
 	if (sourceFile.empty() || set.empty()) {
 		wxLogError("Template source entries are invalid.");
-		wxMessageBox(_("Template source entries are invalid."), _("Reference Error"), wxICON_ERROR, owner);
+		host->ShowMessage(HostMessageLevel::Error, _("Template source entries are invalid."), _("Reference Error"));
 		return 1;
 	}
 
 	if (loadAll) {
-		owner->StartSubProgress(10, 20);
+		host->StartSubProgress(10, 20);
 		return AddFromSliderSet(sourceFile, set, false, appendNewSliders);
 	}
 	else
@@ -3105,7 +3147,7 @@ int OutfitProject::LoadReferenceTemplate(
 
 int OutfitProject::LoadReferenceNif(const std::string& fileName, const std::string& shapeName, bool mergeSliders, bool mergeZaps) {
 	if (mergeZaps || mergeSliders) {
-		owner->DeleteSliders(mergeSliders, mergeZaps);
+		host->DeleteSlidersForMerge(mergeSliders, mergeZaps);
 		DeleteShape(baseShape);
 	}
 	else
@@ -3121,12 +3163,12 @@ int OutfitProject::LoadReferenceNif(const std::string& fileName, const std::stri
 			wxString errorText = wxString::Format(_("NIF version not supported!\n\nFile: %s\n%s"), fileName, refNif.GetHeader().GetVersion().GetVersionInfo());
 
 			wxLogError(errorText);
-			wxMessageBox(errorText, _("Reference Error"), wxICON_ERROR, owner);
+			host->ShowMessage(HostMessageLevel::Error, errorText, _("Reference Error"));
 			return 3;
 		}
 
 		wxLogError("Could not load reference NIF file '%s'!", fileName);
-		wxMessageBox(wxString::Format(_("Could not load reference NIF file '%s'!"), fileName), _("Reference Error"), wxICON_ERROR, owner);
+		host->ShowMessage(HostMessageLevel::Error, wxString::Format(_("Could not load reference NIF file '%s'!"), fileName), _("Reference Error"));
 		return 2;
 	}
 
@@ -3143,12 +3185,7 @@ int OutfitProject::LoadReferenceNif(const std::string& fileName, const std::stri
 		deletedShapes.push_back(shapeName);
 	}
 
-	// Add cloth data block of NIF to the list
-	std::vector<BSClothExtraData*> clothDataBlocks = refNif.GetChildren<BSClothExtraData>(nullptr, true);
-	for (auto& cloth : clothDataBlocks)
-		clothData[fileName] = cloth->Clone();
-
-	refNif.GetHeader().DeleteBlockByType("BSClothExtraData");
+	clothData.Capture(refNif, fileName, {refShape}, IsSkeletonBone);
 
 	// Record physics XML links of the reference before it is merged in
 	CaptureRootPhysicsData(refNif);
@@ -3186,10 +3223,8 @@ int OutfitProject::LoadReferenceNif(const std::string& fileName, const std::stri
 
 	if (!deletedShapes.empty()) {
 		std::string shapesJoin = JoinStrings(deletedShapes, "; ");
-		wxMessageBox(wxString::Format("%s\n \n%s", _("The following shapes were deleted. Rename the duplicates yourself beforehand if you wish to keep them."), shapesJoin),
-					 _("Deleted Shapes"),
-					 wxOK | wxICON_WARNING,
-					 owner);
+		host->ShowMessage(HostMessageLevel::Warning, wxString::Format("%s\n \n%s", _("The following shapes were deleted. Rename the duplicates yourself beforehand if you wish to keep them."), shapesJoin),
+					 _("Deleted Shapes"));
 	}
 
 	return 0;
@@ -3197,7 +3232,7 @@ int OutfitProject::LoadReferenceNif(const std::string& fileName, const std::stri
 
 int OutfitProject::LoadReference(const std::string& fileName, const std::string& setName, const std::string& shapeName, bool mergeSliders, bool mergeZaps, bool appendNewSliders) {
 	if (mergeZaps || mergeSliders) {
-		owner->DeleteSliders(mergeSliders, mergeZaps);
+		host->DeleteSlidersForMerge(mergeSliders, mergeZaps);
 		DeleteShape(baseShape);
 	}
 	else
@@ -3206,7 +3241,7 @@ int OutfitProject::LoadReference(const std::string& fileName, const std::string&
 	SliderSetFile sset(fileName);
 	if (sset.fail()) {
 		wxLogError("Could not load slider set file '%s'!", fileName);
-		wxMessageBox(wxString::Format(_("Could not load slider set file '%s'!"), fileName), _("Reference Error"), wxICON_ERROR, owner);
+		host->ShowMessage(HostMessageLevel::Error, wxString::Format(_("Could not load slider set file '%s'!"), fileName), _("Reference Error"));
 		return 1;
 	}
 
@@ -3216,7 +3251,7 @@ int OutfitProject::LoadReference(const std::string& fileName, const std::string&
 	SliderSet refSet;
 	if (sset.GetSet(setName, refSet, appendNewSliders)) {
 		wxLogError("Could not load set '%s' from slider set file '%s'!", setName, fileName);
-		wxMessageBox(wxString::Format(_("Could not load set '%s' from slider set file '%s'!"), setName, fileName), _("Reference Error"), wxICON_ERROR, owner);
+		host->ShowMessage(HostMessageLevel::Error, wxString::Format(_("Could not load set '%s' from slider set file '%s'!"), setName, fileName), _("Reference Error"));
 		return 1;
 	}
 
@@ -3233,14 +3268,14 @@ int OutfitProject::LoadReference(const std::string& fileName, const std::string&
 			wxString errorText = wxString::Format(_("NIF version not supported!\n\nFile: %s\n%s"), refFile, refNif.GetHeader().GetVersion().GetVersionInfo());
 
 			wxLogError(errorText);
-			wxMessageBox(errorText, _("Reference Error"), wxICON_ERROR, owner);
+			host->ShowMessage(HostMessageLevel::Error, errorText, _("Reference Error"));
 			ClearReference();
 			return 5;
 		}
 
 		ClearReference();
 		wxLogError("Could not load reference NIF file '%s'!", refFile);
-		wxMessageBox(wxString::Format(_("Could not load reference NIF file '%s'!"), refFile), _("Reference Error"), wxICON_ERROR, owner);
+		host->ShowMessage(HostMessageLevel::Error, wxString::Format(_("Could not load reference NIF file '%s'!"), refFile), _("Reference Error"));
 		return 2;
 	}
 
@@ -3250,7 +3285,7 @@ int OutfitProject::LoadReference(const std::string& fileName, const std::string&
 	if (shapes.empty()) {
 		ClearReference();
 		wxLogError("Reference NIF file '%s' does not contain any shapes.", refFile);
-		wxMessageBox(wxString::Format(_("Reference NIF file '%s' does not contain any shapes."), refFile), _("Reference Error"), wxICON_ERROR, owner);
+		host->ShowMessage(HostMessageLevel::Error, wxString::Format(_("Reference NIF file '%s' does not contain any shapes."), refFile), _("Reference Error"));
 		return 3;
 	}
 
@@ -3262,12 +3297,13 @@ int OutfitProject::LoadReference(const std::string& fileName, const std::string&
 	if (!refShape) {
 		ClearReference();
 		wxLogError("Shape '%s' not found in reference NIF file '%s'!", shape, refFile);
-		wxMessageBox(wxString::Format(_("Shape '%s' not found in reference NIF file '%s'!"), shape, refFile), _("Reference Error"), wxICON_ERROR, owner);
+		host->ShowMessage(HostMessageLevel::Error, wxString::Format(_("Shape '%s' not found in reference NIF file '%s'!"), shape, refFile), _("Reference Error"));
 		return 4;
 	}
 
 	ResolveTargetConflictsForIncomingShapes({{shape, refSet.ShapeToTarget(shape)}});
-	sset.GetSet(setName, activeSet, appendNewSliders);
+	// Only the reference shape is taken from the set
+	sset.GetSet(setName, activeSet, appendNewSliders, shape);
 	activeSet.SetBaseDataPath(ProjectUtil::GetProjectPath() + PathSepStr + "ShapeData");
 
 	std::vector<std::string> deletedShapes;
@@ -3279,12 +3315,7 @@ int OutfitProject::LoadReference(const std::string& fileName, const std::string&
 		deletedShapes.push_back(shape);
 	}
 
-	// Add cloth data block of NIF to the list
-	std::vector<BSClothExtraData*> clothDataBlocks = refNif.GetChildren<BSClothExtraData>(nullptr, true);
-	for (auto& cloth : clothDataBlocks)
-		clothData[refFile] = cloth->Clone();
-
-	refNif.GetHeader().DeleteBlockByType("BSClothExtraData");
+	clothData.Capture(refNif, refFile, {refShape}, IsSkeletonBone);
 
 	// Record physics XML links of the reference before it is merged in
 	CaptureRootPhysicsData(refNif);
@@ -3349,38 +3380,39 @@ int OutfitProject::LoadReference(const std::string& fileName, const std::string&
 
 	if (!deletedShapes.empty()) {
 		std::string shapesJoin = JoinStrings(deletedShapes, "; ");
-		wxMessageBox(wxString::Format("%s\n \n%s",
+		host->ShowMessage(HostMessageLevel::Warning, wxString::Format("%s\n \n%s",
 									  _("The following shapes were deleted. Rename the duplicates yourself beforehand if you wish to keep them."),
 									  shapesJoin),
-					 _("Deleted Shapes"),
-					 wxOK | wxICON_WARNING,
-					 owner);
+					 _("Deleted Shapes"));
 	}
 
 	return 0;
 }
 
-int OutfitProject::LoadFromSliderSet(const std::string& fileName, const std::string& sliderSetName, std::vector<std::string>* origShapeOrder) {
-	owner->StartProgress(_("Loading slider set..."));
+int OutfitProject::LoadFromSliderSet(const std::string& fileName,
+									 const std::string& sliderSetName,
+									 std::vector<std::string>* origShapeOrder,
+									 const std::string& shapeDataPath) {
+	host->StartProgress(_("Loading slider set..."));
 	SliderSetFile InSS(fileName);
 	if (InSS.fail()) {
-		owner->EndProgress();
+		host->EndProgress();
 		return 1;
 	}
 
 	UpdateProgress(20, _("Retrieving sliders..."));
 	if (InSS.GetSet(sliderSetName, activeSet)) {
-		owner->EndProgress();
+		host->EndProgress();
 		return 3;
 	}
 
-	activeSet.SetBaseDataPath(ProjectUtil::GetProjectPath() + PathSepStr + "ShapeData");
+	activeSet.SetBaseDataPath(shapeDataPath.empty() ? ProjectUtil::GetProjectPath() + PathSepStr + "ShapeData" : shapeDataPath);
 
 	std::string inputNif = activeSet.GetInputFileName();
 
 	UpdateProgress(30, _("Loading outfit shapes..."));
 	if (ImportNIF(inputNif, true, sliderSetName)) {
-		owner->EndProgress();
+		host->EndProgress();
 		return 4;
 	}
 
@@ -3463,7 +3495,7 @@ int OutfitProject::LoadFromSliderSet(const std::string& fileName, const std::str
 		mRefShapeName = baseShape->name.get();
 	}
 
-	owner->EndProgress();
+	host->EndProgress();
 	return 0;
 }
 
@@ -3472,18 +3504,18 @@ int OutfitProject::AddFromSliderSet(const std::string& fileName,
 									const bool newDataLocal,
 									const bool appendNewSliders,
 									const bool setAsReference) {
-	owner->StartProgress(_("Adding slider set..."));
+	host->StartProgress(_("Adding slider set..."));
 	const bool hadBaseShape = baseShape != nullptr;
 	SliderSetFile InSS(fileName);
 	if (InSS.fail()) {
-		owner->EndProgress();
+		host->EndProgress();
 		return 1;
 	}
 
 	SliderSet addSet;
 	UpdateProgress(20, _("Retrieving sliders..."));
 	if (InSS.GetSet(sliderSetName, addSet)) {
-		owner->EndProgress();
+		host->EndProgress();
 		return 2;
 	}
 
@@ -3500,7 +3532,7 @@ int OutfitProject::AddFromSliderSet(const std::string& fileName,
 	std::map<std::string, std::string> renamedShapes;
 	UpdateProgress(30, _("Adding outfit shapes..."));
 	if (ImportNIF(inputNif, false, "", &renamedShapes)) {
-		owner->EndProgress();
+		host->EndProgress();
 		return 3;
 	}
 
@@ -3546,12 +3578,10 @@ int OutfitProject::AddFromSliderSet(const std::string& fileName,
 			renamedShapesOrig.push_back(rs.first);
 
 		std::string shapesJoin = JoinStrings(renamedShapesOrig, "; ");
-		wxMessageBox(wxString::Format("%s\n \n%s",
+		host->ShowMessage(HostMessageLevel::Warning, wxString::Format("%s\n \n%s",
 									  _("The following shapes were renamed and won't have slider data attached. Rename the duplicates yourself beforehand."),
 									  shapesJoin),
-					 _("Renamed Shapes"),
-					 wxOK | wxICON_WARNING,
-					 owner);
+					 _("Renamed Shapes"));
 	}
 
 	std::vector<std::pair<std::string, std::string>> incomingShapeTargets;
@@ -3583,7 +3613,7 @@ int OutfitProject::AddFromSliderSet(const std::string& fileName,
 			mRefShapeName = baseShape->name.get();
 	}
 
-	owner->EndProgress();
+	host->EndProgress();
 	return 0;
 }
 
@@ -3827,7 +3857,8 @@ void OutfitProject::ConformShape(NiShape* shape, const ConformOptions& options) 
 		return;
 
 	std::unordered_map<uint16_t, float> mask;
-	owner->glView->GetShapeMask(mask, baseShape->name.get());
+	if (Mesh* refMesh = host->GetShapeMesh(baseShape->name.get()))
+		mask = MaskOps::GetMasked(*refMesh);
 
 	std::set<uint16_t> maskIndices;
 	for (auto& m : mask)
@@ -3920,7 +3951,7 @@ void OutfitProject::CollectVertexData(NiShape* shape, UndoStateShape& uss, const
 	const std::vector<Vector3>* bitangents = workNif.GetBitangentsForShape(shape);
 	const std::vector<float>* eyeData = workNif.GetEyeDataForShape(shape);
 	AnimSkin& skin = workAnim.shapeSkinning[shape->name.get()];
-	Mesh* m = owner->glView->GetMesh(shape->name.get());
+	Mesh* m = host->GetShapeMesh(shape->name.get());
 	const float* mask = m ? m->mask.get() : nullptr;
 
 	uss.hadVertexColors = colors && !colors->empty();
@@ -4046,6 +4077,9 @@ bool OutfitProject::PrepareDeleteVerts(NiShape* shape, const std::unordered_map<
 }
 
 void OutfitProject::ApplyShapeMeshUndo(NiShape* shape, std::vector<float>& mask, const UndoStateShape& uss, bool bUndo) {
+	if (uss.hasClothSources)
+		clothData.SetShapeSources(shape->name.get(), bUndo ? uss.clothSourcesBefore : uss.clothSourcesAfter);
+
 	const std::vector<UndoStateVertex>& delVerts = bUndo ? uss.addVerts : uss.delVerts;
 	const std::vector<UndoStateVertex>& addVerts = bUndo ? uss.delVerts : uss.addVerts;
 	const std::vector<UndoStateTriangle>& delTris = bUndo ? uss.addTris : uss.delTris;
@@ -5314,6 +5348,14 @@ void OutfitProject::PrepareCopyGeo(NiShape* source, NiShape* target, UndoStateSh
 		ApplyShapeTransformToGeometry(target);
 	}
 
+	uss.hasClothSources = true;
+	uss.clothSourcesBefore = clothData.GetShapeSources(target->name.get());
+	uss.clothSourcesAfter = uss.clothSourcesBefore;
+	for (const auto& sourceName : clothData.GetShapeSources(source->name.get())) {
+		if (std::find(uss.clothSourcesAfter.begin(), uss.clothSourcesAfter.end(), sourceName) == uss.clothSourcesAfter.end())
+			uss.clothSourcesAfter.push_back(sourceName);
+	}
+
 	uint16_t snVerts = source->GetNumVertices();
 	uint16_t tnVerts = target->GetNumVertices();
 	uint32_t snTris = source->GetNumTriangles();
@@ -5359,6 +5401,8 @@ NiShape* OutfitProject::DuplicateShape(NiShape* sourceShape, const std::string& 
 	workAnim.CloneShape(&workNif, sourceShape, destShapeName);
 
 	auto newShape = workNif.CloneShape(sourceShape, destShapeName);
+	if (newShape)
+		clothData.SetShapeSources(destShapeName, clothData.GetShapeSources(sourceShape->name.get()));
 
 	std::string shapeName = sourceShape->name.get();
 	std::string srcTarget = ShapeToTarget(shapeName);
@@ -5409,10 +5453,13 @@ void OutfitProject::DeleteShape(NiShape* shape) {
 
 	std::string shapeName = shape->name.get();
 	workAnim.ClearShape(shapeName);
-	owner->glView->DeleteMesh(shapeName);
+	host->OnShapeDeleting(shape);
+	shapeRefSources.erase(shapeName);
 	shapeTextures.erase(shapeName);
 	shapeMaterialFiles.erase(shapeName);
+	shapeSFMaterials.erase(shapeName);
 	shapePhysicsFiles.erase(shapeName);
+	clothData.RemoveShape(shapeName);
 
 	if (IsBaseShape(shape)) {
 		morpher.UnlinkRefDiffData();
@@ -5422,7 +5469,6 @@ void OutfitProject::DeleteShape(NiShape* shape) {
 		mRefShapeName.clear();
 	}
 
-	owner->ClearSelected(shape);
 	workNif.DeleteShape(shape);
 }
 
@@ -5505,6 +5551,19 @@ void OutfitProject::MergeRootExtraData(NifFile& srcNif) {
 		return nullptr;
 	};
 
+	// Only the plain value types are compared, anything else is offered in case it differs
+	auto sameContent = [](NiExtraData* extraData, NiExtraData* other) {
+		if (auto integerData = dynamic_cast<NiIntegerExtraData*>(extraData))
+			return integerData->integerData == static_cast<NiIntegerExtraData*>(other)->integerData;
+		if (auto stringData = dynamic_cast<NiStringExtraData*>(extraData))
+			return stringData->stringData.get() == static_cast<NiStringExtraData*>(other)->stringData.get();
+		if (auto floatData = dynamic_cast<NiFloatExtraData*>(extraData))
+			return floatData->floatData == static_cast<NiFloatExtraData*>(other)->floatData;
+		if (auto booleanData = dynamic_cast<NiBooleanExtraData*>(extraData))
+			return booleanData->booleanData == static_cast<NiBooleanExtraData*>(other)->booleanData;
+		return false;
+	};
+
 	std::vector<RootExtraDataCandidate> merging;
 	for (auto& extraDataRef : srcRoot->extraDataRefs) {
 		auto extraData = srcNif.GetHeader().GetBlock<NiExtraData>(extraDataRef);
@@ -5520,8 +5579,15 @@ void OutfitProject::MergeRootExtraData(NifFile& srcNif) {
 			return findMatch(extraData, candidate.source);
 		});
 
-		if (!duplicate)
-			merging.push_back({extraData, findLoaded(extraData)});
+		if (duplicate)
+			continue;
+
+		// Replacing a block with an identical one changes nothing, so it isn't offered
+		auto loaded = findLoaded(extraData);
+		if (loaded && sameContent(extraData, loaded))
+			continue;
+
+		merging.push_back({extraData, loaded});
 	}
 
 	if (merging.empty())
@@ -5577,7 +5643,7 @@ bool OutfitProject::ChooseRootExtraData(std::vector<RootExtraDataCandidate>& mer
 	}
 
 	// Unattended runs get the default answer of "everything but the replacements"
-	if (suppressPrompts) {
+	if (!host->IsInteractive()) {
 		keepChosen(preSelected);
 		return true;
 	}
@@ -5586,12 +5652,11 @@ bool OutfitProject::ChooseRootExtraData(std::vector<RootExtraDataCandidate>& mer
 	if (anyReplaced)
 		message += "\n \n" + _("The entries that aren't checked already exist in the project under the same name. Only one block of a name can be used, so merging one of them replaces the one that is currently loaded.");
 
-	wxMultiChoiceDialog extraDataChoice(owner, message, _("Choose extra data"), extraDataNames);
-	extraDataChoice.SetSelections(preSelected);
-	if (extraDataChoice.ShowModal() == wxID_CANCEL)
+	wxArrayInt selections = preSelected;
+	if (!host->ChooseMany(message, _("Choose extra data"), extraDataNames, selections))
 		return false;
 
-	keepChosen(extraDataChoice.GetSelections());
+	keepChosen(selections);
 	return true;
 }
 
@@ -5601,6 +5666,7 @@ void OutfitProject::CaptureShapeDeleteState(NiShape* shape, UndoStateShapeDelete
 
 	state.shapeName = shape->name.get();
 	state.wasBaseShape = IsBaseShape(shape);
+	state.clothSources = clothData.GetShapeSources(state.shapeName);
 
 	// Capture reference info so it can be restored on undo
 	if (state.wasBaseShape) {
@@ -5645,6 +5711,10 @@ void OutfitProject::CaptureShapeDeleteState(NiShape* shape, UndoStateShapeDelete
 	if (mat != shapeMaterialFiles.end())
 		state.materialFile = mat->second;
 
+	auto sfMat = shapeSFMaterials.find(state.shapeName);
+	if (sfMat != shapeSFMaterials.end())
+		state.sfMaterial = sfMat->second;
+
 	auto physics = shapePhysicsFiles.find(state.shapeName);
 	if (physics != shapePhysicsFiles.end())
 		state.physicsFiles = physics->second;
@@ -5678,6 +5748,8 @@ NiShape* OutfitProject::RestoreDeletedShape(UndoStateShapeDelete& state) {
 	if (!restoredShape)
 		return nullptr;
 
+	clothData.SetShapeSources(restoreName, state.clothSources);
+
 	// Reload bone weights from the cloned NIF blocks
 	workAnim.LoadFromNif(&workNif, restoredShape);
 
@@ -5699,6 +5771,9 @@ NiShape* OutfitProject::RestoreDeletedShape(UndoStateShapeDelete& state) {
 	if (state.materialFile.has_value())
 		shapeMaterialFiles[state.shapeName] = state.materialFile.value();
 
+	if (state.sfMaterial)
+		shapeSFMaterials[state.shapeName] = state.sfMaterial;
+
 	if (!state.physicsFiles.empty())
 		shapePhysicsFiles[state.shapeName] = state.physicsFiles;
 
@@ -5719,7 +5794,15 @@ void OutfitProject::RenameShape(NiShape* shape, const std::string& newShapeName)
 	std::string oldTarget = ShapeToTarget(shapeName);
 
 	workNif.RenameShape(shape, newShapeName);
+	clothData.RenameShape(shapeName, newShapeName);
 	workAnim.RenameShape(shapeName, newShapeName);
+
+	auto refSource = shapeRefSources.find(shapeName);
+	if (refSource != shapeRefSources.end()) {
+		auto source = refSource->second;
+		shapeRefSources.erase(refSource);
+		shapeRefSources[newShapeName] = source;
+	}
 
 	bool isBaseShape = IsBaseShape(shape);
 	for (size_t si = 0; si < activeSet.size(); ++si) {
@@ -5765,6 +5848,13 @@ void OutfitProject::RenameShape(NiShape* shape, const std::string& newShapeName)
 		auto value = mat->second;
 		shapeMaterialFiles.erase(mat);
 		shapeMaterialFiles[newShapeName] = value;
+	}
+
+	auto sfMat = shapeSFMaterials.find(shapeName);
+	if (sfMat != shapeSFMaterials.end()) {
+		auto value = sfMat->second;
+		shapeSFMaterials.erase(sfMat);
+		shapeSFMaterials[newShapeName] = value;
 	}
 
 	auto physics = shapePhysicsFiles.find(shapeName);
@@ -6615,6 +6705,14 @@ std::vector<bool> OutfitProject::CalculateAsymmetricTriangleVertexMask(NiShape* 
 }
 
 int OutfitProject::ImportNIF(const std::string& fileName, bool clear, const std::string& inOutfitName, std::map<std::string, std::string>* renamedShapes) {
+	std::fstream fileStream;
+	if (!fileName.empty())
+		PlatformUtil::OpenFileStream(fileStream, fileName, std::ios::in | std::ios::binary);
+
+	return ImportNIF(fileStream, fileName, clear, inOutfitName, renamedShapes);
+}
+
+int OutfitProject::ImportNIF(std::istream& fileStream, const std::string& fileName, bool clear, const std::string& inOutfitName, std::map<std::string, std::string>* renamedShapes) {
 	if (clear)
 		ClearOutfit();
 
@@ -6651,9 +6749,6 @@ int OutfitProject::ImportNIF(const std::string& fileName, bool clear, const std:
 		}
 	}
 
-	std::fstream fileStream;
-	PlatformUtil::OpenFileStream(fileStream, fileName, std::ios::in | std::ios::binary);
-
 	NifFile nif;
 	int error = nif.Load(fileStream);
 	if (error) {
@@ -6661,12 +6756,12 @@ int OutfitProject::ImportNIF(const std::string& fileName, bool clear, const std:
 			wxString errorText = wxString::Format(_("NIF version not supported!\n\nFile: %s\n%s"), fileName, nif.GetHeader().GetVersion().GetVersionInfo());
 
 			wxLogError(errorText);
-			wxMessageBox(errorText, _("NIF Error"), wxICON_ERROR, owner);
+			host->ShowMessage(HostMessageLevel::Error, errorText, _("NIF Error"));
 			return 4;
 		}
 
 		wxLogError("Could not load NIF file '%s'!", fileName);
-		wxMessageBox(wxString::Format(_("Could not load NIF file '%s'!"), fileName), _("NIF Error"), wxICON_ERROR, owner);
+		host->ShowMessage(HostMessageLevel::Error, wxString::Format(_("Could not load NIF file '%s'!"), fileName), _("NIF Error"));
 		return 1;
 	}
 
@@ -6714,12 +6809,7 @@ int OutfitProject::ImportNIF(const std::string& fileName, bool clear, const std:
 		}
 	}
 
-	// Add cloth data block of NIF to the list
-	std::vector<BSClothExtraData*> clothDataBlocks = nif.GetChildren<BSClothExtraData>(nullptr, true);
-	for (auto& cloth : clothDataBlocks)
-		clothData[fileName] = cloth->Clone();
-
-	nif.GetHeader().DeleteBlockByType("BSClothExtraData");
+	clothData.Capture(nif, fileName, nif.GetShapes(), IsSkeletonBone);
 
 	// Record physics XML links of all shapes before they are merged in
 	CaptureRootPhysicsData(nif);
@@ -6745,10 +6835,9 @@ int OutfitProject::ImportNIF(const std::string& fileName, bool clear, const std:
 
 int OutfitProject::ExportNIF(const std::string& fileName, const std::vector<Mesh*>& modMeshes, bool withRef, std::optional<bool> useInternalGeom) {
 	workAnim.CleanupBones();
-	owner->UpdateAnimationGUI();
+	host->OnAnimationChanged();
 
 	NifFile clone(workNif);
-	ChooseClothData(clone);
 	ChoosePhysicsData(clone);
 
 	std::vector<Vector3> liveVerts;
@@ -6781,15 +6870,17 @@ int OutfitProject::ExportNIF(const std::string& fileName, const std::vector<Mesh
 		std::string baseShapeName = baseShape->name.get();
 		auto bshape = clone.FindBlockByName<NiShape>(baseShapeName);
 		clone.DeleteShape(bshape);
-		workAnim.WriteToNif(&clone, baseShapeName);
+		WriteAnimToNif(clone, baseShapeName);
 	}
 	else
-		workAnim.WriteToNif(&clone);
+		WriteAnimToNif(clone);
+
+	ChooseClothData(clone);
 
 	for (auto& s : clone.GetShapes())
 		clone.UpdateSkinPartitions(s);
 
-	clone.SetShapeOrder(owner->GetShapeList());
+	clone.SetShapeOrder(GetShapeOrder());
 	clone.GetHeader().SetExportInfo("Exported using Outfit Studio.");
 
 	GenerateStarfieldMeshlets(clone);
@@ -6806,42 +6897,43 @@ int OutfitProject::ExportNIF(const std::string& fileName, const std::vector<Mesh
 }
 
 
-void OutfitProject::ChooseClothData(NifFile& nif) {
-	if (!clothData.empty()) {
-		wxArrayString clothFileNames;
-		for (auto& cloth : clothData)
-			clothFileNames.Add(wxString::FromUTF8(cloth.first));
+void OutfitProject::WriteAnimToNif(NifFile& nif, const std::string& shapeException) {
+	if (workAnim.WriteToNif(&nif, shapeException))
+		return;
 
-		wxArrayInt sel;
-		if (suppressPrompts) {
-			// Unattended runs get the default answer of "all origins"
-			for (size_t i = 0; i < clothFileNames.GetCount(); i++)
-				sel.Add(static_cast<int>(i));
+	wxString message = _("Bone information incomplete. Exported data will not contain correct bone entries! Be sure to load a reference NIF prior to export.");
+	wxLogWarning(message);
+
+	if (host->IsInteractive())
+		host->ShowMessage(HostMessageLevel::Warning, message, _("Export Warning"));
+}
+
+void OutfitProject::ChooseClothData(NifFile& nif) {
+	// NIF imports are automatic. Only standalone HKX imports need a choice,
+	// because they have no source shapes to associate them with.
+	ClothData::Sources additional;
+	const auto& manual = clothData.GetManualSources();
+	if (!manual.empty()) {
+		if (!host->IsInteractive()) {
+			// Unattended runs get the default answer of "all additional sources"
+			additional = manual;
 		}
 		else {
-			wxMultiChoiceDialog clothDataChoice(owner,
-												_("There was cloth physics data loaded at some point (BSClothExtraData). Please choose all the origins to use in the output."),
-												_("Choose cloth data"),
-												clothFileNames);
-			if (clothDataChoice.ShowModal() == wxID_CANCEL)
-				return;
+			wxArrayString names;
+			for (const auto& source : manual)
+				names.Add(wxString::FromUTF8(source));
 
-			sel = clothDataChoice.GetSelections();
-		}
-
-		for (size_t i = 0; i < sel.Count(); i++) {
-			std::string selString{clothFileNames[sel[i]].ToUTF8()};
-			if (!selString.empty()) {
-				auto clothBlock = clothData[selString]->Clone();
-				uint32_t id = nif.GetHeader().AddBlock(std::move(clothBlock));
-				if (id != 0xFFFFFFFF) {
-					auto root = nif.GetRootNode();
-					if (root)
-						root->extraDataRefs.AddBlockRef(id);
-				}
+			wxArrayInt sel;
+			if (host->ChooseMany(_("The original cloth data of the exported shapes is preserved automatically. Choose any additional imported HKX data to include."),
+								 _("Choose additional cloth data"),
+								 names,
+								 sel)) {
+				for (size_t i = 0; i < sel.Count(); i++)
+					additional.push_back(manual[sel[i]]);
 			}
 		}
 	}
+	clothData.Apply(nif, additional);
 }
 
 void OutfitProject::ChoosePhysicsData(NifFile& nif) {
@@ -6853,21 +6945,18 @@ void OutfitProject::ChoosePhysicsData(NifFile& nif) {
 		return;
 
 	size_t chosen = 0;
-	if (rootPhysicsData.size() > 1 && !suppressPrompts) {
+	if (rootPhysicsData.size() > 1 && host->IsInteractive()) {
 		wxArrayString physicsFileNames;
 		for (auto& physicsData : rootPhysicsData)
 			physicsFileNames.Add(wxString::FromUTF8(physicsData->stringData.get()));
 
-		wxSingleChoiceDialog physicsDataChoice(
-			owner,
-			_("There was HDT-SMP physics data loaded at some point. Only one physics file can be linked to the root node, so please choose the one to use in the output."),
-			_("Choose physics data"),
-			physicsFileNames);
-		physicsDataChoice.SetSelection(0);
-		if (physicsDataChoice.ShowModal() == wxID_CANCEL)
+		int sel = 0;
+		if (!host->ChooseOne(_("There was HDT-SMP physics data loaded at some point. Only one physics file can be linked to the root node, so please choose the one to use in the output."),
+							 _("Choose physics data"),
+							 physicsFileNames,
+							 sel))
 			return;
 
-		int sel = physicsDataChoice.GetSelection();
 		if (sel == wxNOT_FOUND)
 			return;
 
@@ -6898,16 +6987,17 @@ int OutfitProject::ExportShapeNIF(const std::string& fileName, const std::vector
 	workAnim.CleanupBones();
 
 	NifFile clone(workNif);
-	ChooseClothData(clone);
 	ChoosePhysicsData(clone);
 
-	clone.SetShapeOrder(owner->GetShapeList());
+	clone.SetShapeOrder(GetShapeOrder());
 
 	for (auto& s : clone.GetShapes())
 		if (find(exportShapes.begin(), exportShapes.end(), s->name.get()) == exportShapes.end())
 			clone.DeleteShape(s);
 
-	workAnim.WriteToNif(&clone);
+	WriteAnimToNif(clone);
+
+	ChooseClothData(clone);
 
 	for (auto& s : clone.GetShapes())
 		clone.UpdateSkinPartitions(s);
@@ -7068,7 +7158,7 @@ bool OutfitProject::SaveExternalMeshes(NifFile& nif, const std::string& nifFileN
 	return true;
 }
 
-int OutfitProject::ImportOBJ(const std::string& fileName, const std::string& shapeName, NiShape* mergeShape) {
+int OutfitProject::ImportOBJ(const std::string& fileName, const ObjImportOptions& options, const std::string& shapeName, NiShape* mergeShape, const ImportChoices& choices) {
 	// Set reference NIF in case nothing was loaded yet
 	if (!workAnim.GetRefNif())
 		workAnim.SetRefNif(&workNif);
@@ -7084,29 +7174,23 @@ int OutfitProject::ImportOBJ(const std::string& fileName, const std::string& sha
 	size_t vertexLimit = workNif.GetVertexLimit();
 	size_t triLimit = workNif.GetTriangleLimit();
 
-	wxString warningLabel;
-	if (!baseShape)
-		warningLabel = _("No reference has been loaded.  For correct bone transforms, you might need to load a reference before importing OBJ files.");
-
-	ObjImportDialog import(owner, fileName, vertexLimit, triLimit, warningLabel);
-	if (import.ShowModal() != wxID_OK)
-		return 1;
-
-	if (obj.LoadForNif(fileName, import.GetOptions())) {
+	if (obj.LoadForNif(fileName, options)) {
 		wxLogError("Could not load OBJ file '%s'!", fileName);
-		wxMessageBox(wxString::Format(_("Could not load OBJ file '%s'!"), fileName), _("OBJ Error"), wxICON_ERROR, owner);
+		host->ShowMessage(HostMessageLevel::Error, wxString::Format(_("Could not load OBJ file '%s'!"), fileName), _("OBJ Error"));
 		return 1;
 	}
 
 	bool copyBaseSkinTrans = false;
-	if (baseShape && !workAnim.GetTransformGlobalToShape(baseShape).IsNearlyEqualTo(MatTransform())) {
-		int res = wxMessageBox(_("The reference shape has a skin coordinate system that is different from the global coordinate system.  Would you like to copy the reference's "
-								 "global-to-skin transform to the imported shapes?"),
-							   _("Copy skin coordinates"),
-							   wxYES_NO | wxCANCEL);
-		if (res == wxCANCEL)
+	if (choices.copyReferenceSkinTransform) {
+		copyBaseSkinTrans = baseShape && *choices.copyReferenceSkinTransform;
+	}
+	else if (baseShape && !workAnim.GetTransformGlobalToShape(baseShape).IsNearlyEqualTo(MatTransform())) {
+		HostAnswer res = host->Ask(_("The reference shape has a skin coordinate system that is different from the global coordinate system.  Would you like to copy the reference's "
+												"global-to-skin transform to the imported shapes?"),
+									_("Copy skin coordinates"), true, HostAnswer::No);
+		if (res == HostAnswer::Cancel)
 			return 1;
-		if (res == wxYES)
+		if (res == HostAnswer::Yes)
 			copyBaseSkinTrans = true;
 	}
 
@@ -7118,7 +7202,7 @@ int OutfitProject::ImportOBJ(const std::string& fileName, const std::string& sha
 		std::vector<Vector3> n;
 		if (!obj.CopyDataForGroup(group, &v, &t, &uv, &n)) {
 			wxLogError("Could not copy data from OBJ file '%s'!", fileName);
-			wxMessageBox(wxString::Format(_("Could not copy data from OBJ file '%s'!"), fileName), _("OBJ Error"), wxICON_ERROR, owner);
+			host->ShowMessage(HostMessageLevel::Error, wxString::Format(_("Could not copy data from OBJ file '%s'!"), fileName), _("OBJ Error"));
 			return 3;
 		}
 
@@ -7135,25 +7219,21 @@ int OutfitProject::ImportOBJ(const std::string& fileName, const std::string& sha
 			std::vector<Vector3> shapeVerts;
 			workNif.GetVertsForShape(mergeShape, shapeVerts);
 			if (shapeVerts.size() == vertCount) {
-				int ret = wxMessageBox(_("The vertex count of the selected .obj file matches the currently selected outfit shape.  Do you wish to update the current shape?  "
-										 "(click No to create a new shape)"),
-									   _("Merge or New"),
-									   wxYES_NO | wxICON_QUESTION,
-									   owner);
-				if (ret == wxYES) {
-					ret = wxMessageBox(_("Update Vertex Positions?"), _("Vertex Position Update"), wxYES_NO | wxICON_QUESTION, owner);
-					if (ret == wxYES)
+				if (AskImportChoice(*host,
+									choices.updateMatchingShape,
+									_("The vertex count of the selected .obj file matches the currently selected outfit shape.  Do you wish to update the current shape?  "
+									"(click No to create a new shape)"),
+									_("Merge or New"))) {
+					if (AskImportChoice(*host, choices.updatePositions, _("Update Vertex Positions?"), _("Vertex Position Update")))
 						workNif.SetVertsForShape(mergeShape, v);
 
 					if (uv.size() == vertCount) {
-						ret = wxMessageBox(_("Update Texture Coordinates?"), _("UV Update"), wxYES_NO | wxICON_QUESTION, owner);
-						if (ret == wxYES)
+						if (AskImportChoice(*host, choices.updateUVs, _("Update Texture Coordinates?"), _("UV Update")))
 							workNif.SetUvsForShape(mergeShape, uv);
 					}
 
 					if (n.size() == vertCount) {
-						ret = wxMessageBox(_("Update Normals?"), _("Normals Update"), wxYES_NO | wxICON_QUESTION, owner);
-						if (ret == wxYES) {
+						if (AskImportChoice(*host, choices.updateNormals, _("Update Normals?"), _("Normals Update"))) {
 							workNif.SetNormalsForShape(mergeShape, n);
 							workNif.CalcTangentsForShape(mergeShape);
 						}
@@ -7162,7 +7242,16 @@ int OutfitProject::ImportOBJ(const std::string& fileName, const std::string& sha
 					return 101;
 				}
 			}
-			useShapeName = wxGetTextFromUser(_("Please specify a name for the new shape"), _("New Shape Name"), useShapeName, owner).ToUTF8();
+			if (choices.newShapeName) {
+				useShapeName = *choices.newShapeName;
+			}
+			else {
+				wxString newShapeName = wxString::FromUTF8(useShapeName);
+				if (!host->GetText(_("Please specify a name for the new shape"), _("New Shape Name"), newShapeName))
+					return 100;
+				useShapeName = newShapeName.ToUTF8();
+			}
+
 			if (useShapeName.empty())
 				return 100;
 		}
@@ -7173,16 +7262,14 @@ int OutfitProject::ImportOBJ(const std::string& fileName, const std::string& sha
 			uint32_t triCountNew = newShape->GetNumTriangles();
 
 			if (vertCountNew < vertCount || triCountNew < triCount) {
-				wxMessageBox(wxString::Format(_("The vertex or triangle limit for '%s' was exceeded.\nRemaining data was dropped.\n\nVertices (current/max): %zu/%zu\nTriangles "
+				host->ShowMessage(HostMessageLevel::Warning, wxString::Format(_("The vertex or triangle limit for '%s' was exceeded.\nRemaining data was dropped.\n\nVertices (current/max): %zu/%zu\nTriangles "
 												"(current/max): %zu/%zu"),
 											  useShapeName,
 											  vertCount,
 											  vertexLimit,
 											  triCount,
 											  triLimit),
-							 _("OBJ Error"),
-							 wxICON_WARNING,
-							 owner);
+							 _("OBJ Error"));
 			}
 
 			if (copyBaseSkinTrans)
@@ -7242,7 +7329,7 @@ int OutfitProject::ExportOBJ(const std::string& fileName, const std::vector<NiSh
 }
 
 #ifdef USE_FBXSDK
-int OutfitProject::ImportFBX(const std::string& fileName, const std::string& shapeName, NiShape* mergeShape) {
+int OutfitProject::ImportFBX(const std::string& fileName, const FBXImportOptions& options, const std::string& shapeName, NiShape* mergeShape, const ImportChoices& choices) {
 	// Set reference NIF in case nothing was loaded yet
 	if (!workAnim.GetRefNif())
 		workAnim.SetRefNif(&workNif);
@@ -7252,27 +7339,21 @@ int OutfitProject::ImportFBX(const std::string& fileName, const std::string& sha
 	size_t vertexLimit = workNif.GetVertexLimit();
 	size_t triLimit = workNif.GetTriangleLimit();
 
-	wxString warningLabel;
-	if (!baseShape)
-		warningLabel = _("No reference has been loaded.  For correct bone transforms, you might need to load a reference before importing FBX files.");
-
-	FBXImportDialog import(owner, fileName, vertexLimit, triLimit, warningLabel);
-	if (import.ShowModal() != wxID_OK)
-		return 1;
-
-	bool result = fbxw.ImportScene(fileName, import.GetOptions());
+	bool result = fbxw.ImportScene(fileName, options);
 	if (!result)
 		return 2;
 
 	bool copyBaseSkinTrans = false;
-	if (baseShape && !workAnim.GetTransformGlobalToShape(baseShape).IsNearlyEqualTo(MatTransform())) {
-		int res = wxMessageBox(_("The reference shape has a skin coordinate system that is different from the global coordinate system.  Would you like to copy the reference's "
-								 "global-to-skin transform to the imported shapes?"),
-							   _("Copy skin coordinates"),
-							   wxYES_NO | wxCANCEL);
-		if (res == wxCANCEL)
+	if (choices.copyReferenceSkinTransform) {
+		copyBaseSkinTrans = baseShape && *choices.copyReferenceSkinTransform;
+	}
+	else if (baseShape && !workAnim.GetTransformGlobalToShape(baseShape).IsNearlyEqualTo(MatTransform())) {
+		HostAnswer res = host->Ask(_("The reference shape has a skin coordinate system that is different from the global coordinate system.  Would you like to copy the reference's "
+												"global-to-skin transform to the imported shapes?"),
+									_("Copy skin coordinates"), true, HostAnswer::No);
+		if (res == HostAnswer::Cancel)
 			return 1;
-		if (res == wxYES)
+		if (res == HostAnswer::Yes)
 			copyBaseSkinTrans = true;
 	}
 
@@ -7292,32 +7373,27 @@ int OutfitProject::ImportFBX(const std::string& fileName, const std::string& sha
 
 		if (mergeShape) {
 			if (mergeShape->GetNumVertices() == vertCount) {
-				int ret = wxMessageBox(_("The vertex count of the selected .fbx file matches the currently selected outfit shape.  Do you wish to update the current shape?  "
-										 "(click No to create a new shape)"),
-									   _("Merge or New"),
-									   wxYES_NO | wxICON_QUESTION,
-									   owner);
-				if (ret == wxYES) {
-					ret = wxMessageBox(_("Update Vertex Positions?"), _("Vertex Position Update"), wxYES_NO | wxICON_QUESTION, owner);
-					if (ret == wxYES)
+				if (AskImportChoice(*host,
+									choices.updateMatchingShape,
+									_("The vertex count of the selected .fbx file matches the currently selected outfit shape.  Do you wish to update the current shape?  "
+									"(click No to create a new shape)"),
+									_("Merge or New"))) {
+					if (AskImportChoice(*host, choices.updatePositions, _("Update Vertex Positions?"), _("Vertex Position Update")))
 						workNif.SetVertsForShape(mergeShape, fbxShape->verts);
 
 					if (fbxShape->uvs.size() == vertCount) {
-						ret = wxMessageBox(_("Update Texture Coordinates?"), _("UV Update"), wxYES_NO | wxICON_QUESTION, owner);
-						if (ret == wxYES)
+						if (AskImportChoice(*host, choices.updateUVs, _("Update Texture Coordinates?"), _("UV Update")))
 							workNif.SetUvsForShape(mergeShape, fbxShape->uvs);
 					}
 
 					if (fbxShape->normals.size() == vertCount) {
-						ret = wxMessageBox(_("Update Normals?"), _("Normals Update"), wxYES_NO | wxICON_QUESTION, owner);
-						if (ret == wxYES) {
+						if (AskImportChoice(*host, choices.updateNormals, _("Update Normals?"), _("Normals Update"))) {
 							workNif.SetNormalsForShape(mergeShape, fbxShape->normals);
 							workNif.CalcTangentsForShape(mergeShape);
 						}
 					}
 
-					ret = wxMessageBox(_("Update Animation Weighting?"), _("Animation Weight Update"), wxYES_NO | wxICON_QUESTION, owner);
-					if (ret == wxYES)
+					if (AskImportChoice(*host, choices.updateWeights, _("Update Animation Weighting?"), _("Animation Weight Update")))
 						for (auto& bn : fbxShape->boneNames)
 							workAnim.SetWeights(mergeShape->name.get(), bn, fbxShape->boneSkin[bn].GetWeights());
 
@@ -7325,7 +7401,16 @@ int OutfitProject::ImportFBX(const std::string& fileName, const std::string& sha
 				}
 			}
 
-			useShapeName = wxGetTextFromUser(_("Please specify a name for the new shape"), _("New Shape Name"), useShapeName, owner).ToUTF8();
+			if (choices.newShapeName) {
+				useShapeName = *choices.newShapeName;
+			}
+			else {
+				wxString newShapeName = wxString::FromUTF8(useShapeName);
+				if (!host->GetText(_("Please specify a name for the new shape"), _("New Shape Name"), newShapeName))
+					return 100;
+				useShapeName = newShapeName.ToUTF8();
+			}
+
 			if (useShapeName.empty())
 				return 100;
 		}
@@ -7340,16 +7425,14 @@ int OutfitProject::ImportFBX(const std::string& fileName, const std::string& sha
 		uint32_t triCountNew = newShape->GetNumTriangles();
 
 		if (vertCountNew < vertCount || triCountNew < triCount) {
-			wxMessageBox(wxString::Format(_("The vertex or triangle limit for '%s' was exceeded.\nRemaining data was dropped.\n\nVertices (current/max): %zu/%zu\nTriangles "
+			host->ShowMessage(HostMessageLevel::Warning, wxString::Format(_("The vertex or triangle limit for '%s' was exceeded.\nRemaining data was dropped.\n\nVertices (current/max): %zu/%zu\nTriangles "
 											"(current/max): %zu/%zu"),
 										  useShapeName,
 										  vertCount,
 										  vertexLimit,
 										  triCount,
 										  triLimit),
-						 _("OBJ Error"),
-						 wxICON_WARNING,
-						 owner);
+						 _("OBJ Error"));
 		}
 
 		if (copyBaseSkinTrans)
@@ -7389,84 +7472,8 @@ int OutfitProject::ExportFBX(const std::string& fileName, const std::vector<NiSh
 }
 #endif
 
-std::unique_ptr<std::istream> OutfitProject::GetExternalGeometryStream(const std::string& dir, const std::string& path, const std::string& nifFilePath) const {
-	// Normalize path: replace backslashes, extract relative geometries path, ensure prefix and suffix
-	std::string meshPath = std::regex_replace(path, std::regex("\\\\+"), "/");
-	meshPath = std::regex_replace(meshPath, std::regex("^(.*?)/geometries/", std::regex_constants::icase), "");
-	meshPath = std::regex_replace(meshPath, std::regex("^/+"), "");
-	meshPath = std::regex_replace(meshPath, std::regex("^(?!^geometries/)", std::regex_constants::icase), "geometries/");
-
-	if (meshPath.size() < 5 || meshPath.compare(meshPath.size() - 5, 5, ".mesh") != 0)
-		meshPath += ".mesh";
-
-	// 1) Loose file in GameDataPath
-	if (auto stream = GameDataStream::OpenLoose(dir + meshPath))
-		return stream;
-
-	// 2) Beside the meshes folder (or NIF directory) of the loading NIF
-	if (!nifFilePath.empty()) {
-		std::string nifDir = std::regex_replace(nifFilePath, std::regex("\\\\+"), "/");
-		std::string nifDirLower = ToLower(nifDir);
-
-		auto meshesPos = nifDirLower.rfind("/meshes/");
-		if (meshesPos != std::string::npos) {
-			if (auto stream = GameDataStream::OpenLoose(nifDir.substr(0, meshesPos + 1) + meshPath))
-				return stream;
-		}
-		else {
-			auto lastSlash = nifDir.rfind('/');
-			if (lastSlash != std::string::npos) {
-				if (auto stream = GameDataStream::OpenLoose(nifDir.substr(0, lastSlash + 1) + meshPath))
-					return stream;
-			}
-		}
-	}
-
-	// 3) Search in archives
-	if (auto stream = GameDataStream::OpenArchive(meshPath))
-		return stream;
-
-	return nullptr;
-}
-
 std::unique_ptr<std::istream> OutfitProject::GetPhysicsXmlStream(const std::string& xmlPath) {
 	return GameDataStream::OpenPhysicsXml(xmlPath, activeSet.GetInputFileName());
-}
-
-bool OutfitProject::GetSFMaterialJSON(const std::string& matPath, std::string& jsonOutput) {
-	if ((TargetGame)Config.GetIntValue("TargetGame") != SF)
-		return false;
-
-	if (!sfMaterialDbsLoaded) {
-		sfMaterialDbsLoaded = true;
-
-		auto cdbPaths = ArchiveMaterialLoader::FindAllCdbPaths();
-
-		for (const auto& cdbPath : cdbPaths) {
-			wxMemoryBuffer data;
-			if (!ArchiveMaterialLoader::ReadFile(cdbPath, data) || data.IsEmpty())
-				continue;
-
-			auto db = std::make_unique<SFMaterialDatabase>();
-			sfMaterialDbContents.emplace_back(static_cast<const char*>(data.GetData()), data.GetDataLen());
-			sfMaterialDbStreams.push_back(std::make_unique<std::istringstream>(sfMaterialDbContents.back(), std::ios::in | std::ios::binary));
-
-			if (db->Load(*sfMaterialDbStreams.back()) && !db->Failed()) {
-				sfMaterialDbs.push_back(std::move(db));
-			}
-			else {
-				sfMaterialDbContents.pop_back();
-				sfMaterialDbStreams.pop_back();
-			}
-		}
-	}
-
-	for (auto& db : sfMaterialDbs) {
-		if (db->GetMaterialJSON(matPath, jsonOutput))
-			return true;
-	}
-
-	return false;
 }
 
 void OutfitProject::ValidateNIF(NifFile& nif, const std::string& nifFilePath) {
@@ -7488,15 +7495,20 @@ void OutfitProject::ValidateNIF(NifFile& nif, const std::string& nifFilePath) {
 
 	if (!match) {
 		if ((targetGame == SKYRIMSE || targetGame == SKYRIMVR) && nif.GetHeader().GetVersion().IsSK()) {
-			if (!Config.Exists("OptimizeForSSE")) {
-				int res = wxMessageBox(_("Would you like Skyrim NIFs to be optimized for SSE during this session?"), _("Target Game"), wxYES_NO | wxICON_INFORMATION, owner);
-				if (res == wxYES)
-					Config.SetDefaultBoolValue("OptimizeForSSE", true);
-				else
-					Config.SetDefaultBoolValue("OptimizeForSSE", false);
+			bool optimize = true;
+			if (Config.Exists("OptimizeForSSE"))
+				optimize = Config["OptimizeForSSE"] == "true";
+			else if (host->IsInteractive()) {
+				HostAnswer res = host->Ask(_("Would you like Skyrim NIFs to be optimized for SSE during this session?"), _("Target Game"), false, HostAnswer::Yes);
+				optimize = res == HostAnswer::Yes;
+				Config.SetDefaultBoolValue("OptimizeForSSE", optimize);
+			}
+			else {
+				// Unattended runs optimize the file, but leave the choice for the session to the user
+				wxLogMessage("Optimizing Skyrim NIF '%s' for SSE.", nifFilePath);
 			}
 
-			if (Config["OptimizeForSSE"] == "true") {
+			if (optimize) {
 				OptOptions options;
 				options.targetVersion.SetFile(V20_2_0_7);
 				options.targetVersion.SetUser(12);
@@ -7506,33 +7518,17 @@ void OutfitProject::ValidateNIF(NifFile& nif, const std::string& nifFilePath) {
 		}
 		else {
 			wxLogWarning("Version of NIF file doesn't match current target game.");
-			wxMessageBox(wxString::Format(_("File format doesn't match the current game. Use FBX export, then start a new project and import the FBX file there.")),
-						 _("Version"),
-						 wxICON_WARNING,
-						 owner);
+			host->ShowMessage(HostMessageLevel::Warning, wxString::Format(_("File format doesn't match the current game. Use FBX export, then start a new project and import the FBX file there.")),
+						 _("Version"));
 		}
 	}
 
-	for (auto& s : nif.GetShapes()) {
-		uint8_t meshIndex = 0;
-		for (auto meshPath : nif.GetExternalGeometryPathRefs(s)) {
-			auto dataPath = Config["GameDataPath"];
+	for (const auto& meshPath : GameDataStream::LoadExternalGeometry(nif, Config["GameDataPath"], nifFilePath))
+		host->ShowMessage(HostMessageLevel::Warning, wxString::Format(_("Unable to locate external mesh data for shape. Expected path: %s"), meshPath),
+					 _("External Mesh Data Load Failure"));
 
-			auto meshStream = GetExternalGeometryStream(dataPath, meshPath.get(), nifFilePath);
-			if (!meshStream) {
-				wxMessageBox(wxString::Format(_("Unable to locate external mesh data for shape. Expected path: %s"), meshPath.get()),
-							 _("External Mesh Data Load Failure"),
-							 wxICON_WARNING,
-							 owner);
-				continue;
-			}
-
-			nif.LoadExternalShapeData(s, *meshStream, meshIndex);
-			meshIndex++;
-		}
-
+	for (auto& s : nif.GetShapes())
 		nif.TriangulateShape(s);
-	}
 }
 
 void OutfitProject::ResetTransforms() {
@@ -7609,12 +7605,12 @@ void OutfitProject::RemoveSkinning() {
 	workNif.DeleteUnreferencedNodes();
 }
 
-bool OutfitProject::CheckForBadBones(bool interactive) {
-	struct ShapeBadBones {
-		std::unordered_map<std::string, MatTransform> badStandard, badCustom;
-		bool fixStanSkin = false;
-	};
-	std::unordered_map<std::string, ShapeBadBones> shapeBBs;
+BadBonesReport OutfitProject::FindBadBones() {
+	BadBonesReport report;
+	auto& shapeBBs = report.shapeBBs;
+	auto& badCBs = report.badCBs;
+	using ShapeBadBones = BadBonesReport::ShapeBadBones;
+	using BadCustomBone = BadBonesReport::BadCustomBone;
 	bool gotAnyBad = false;
 
 	// Find bad bones for every skinned shape, initializing shapeBBs.
@@ -7630,21 +7626,13 @@ bool OutfitProject::CheckForBadBones(bool interactive) {
 		if (!sbb.badStandard.empty())
 			sbb.fixStanSkin = true;
 	}
-	if (!gotAnyBad) {
-		if (interactive)
-			wxMessageBox(_("No Bad Bones Found."), _("No Bad Bones"), wxOK, owner);
-		return false;
-	}
+	if (!gotAnyBad)
+		return report;
+
+	report.found = true;
 
 	// For bad custom bones, we need to rearrange the data so it's keyed
 	// on bone name rather than shape name.
-	struct BadCustomBone {
-		std::unordered_set<std::string> badShapes, goodShapes;
-		enum FixType {DoNothing, TrustNode, TrustSkin};
-		int fixtype = DoNothing;
-		std::string trustShape;
-	};
-	std::unordered_map<std::string, BadCustomBone> badCBs;
 	for (auto& sbbp : shapeBBs) {
 		const std::string& shapeName = sbbp.first;
 		ShapeBadBones& sbb = sbbp.second;
@@ -7746,220 +7734,22 @@ bool OutfitProject::CheckForBadBones(bool interactive) {
 		}
 	}
 
-	if (interactive) {
-		// Create dialog window
-		wxDialog dlg(owner, -1, _("Bad Bones"), wxDefaultPosition, wxSize(800,600), wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER);
-		wxBoxSizer* topBox = new wxBoxSizer(wxVERTICAL);
-		wxSizerFlags sizerFlags = wxSizerFlags().Expand().Border(wxALL, 5);
-		constexpr int wrapPixels = 800;
-		wxScrolledWindow* wnd = new wxScrolledWindow(&dlg);
-		topBox->Add(wnd, wxSizerFlags().Expand().Proportion(1));
-		wxBoxSizer* scrollBox = new wxBoxSizer(wxVERTICAL);
-		wnd->SetScrollRate(30, 50);
+	return report;
+}
 
-		// A helper class for creating the collapsible panes
-		struct CollapsePane {
-			wxScrolledWindow* wnd;
-			wxCollapsiblePane* collapse;
-			wxFlexGridSizer* collPaneBox;
-			CollapsePane(wxScrolledWindow* wi, wxSizer* boxSizer, const wxString& label, const wxString& col1Label):
-				wnd(wi) {
-				wxSizerFlags sizerFlags = wxSizerFlags().Expand().Border(wxALL, 5);
-				collapse = new wxCollapsiblePane(wnd, wxID_ANY, label, wxDefaultPosition, wxDefaultSize, wxCP_DEFAULT_STYLE | wxCP_NO_TLW_RESIZE);
-				boxSizer->Add(collapse, sizerFlags);
-				collPaneBox = new wxFlexGridSizer(4);
-				collPaneBox->Add(new wxStaticText(collapse->GetPane(), wxID_ANY, col1Label), sizerFlags);
-				collPaneBox->Add(new wxStaticText(collapse->GetPane(), wxID_ANY, _("Error in rotation")), sizerFlags);
-				collPaneBox->Add(new wxStaticText(collapse->GetPane(), wxID_ANY, _("Error in translation")), sizerFlags);
-				collPaneBox->Add(new wxStaticText(collapse->GetPane(), wxID_ANY, _("Error in scale")), sizerFlags);
-			}
-			void AddRow(const wxString& label, const MatTransform& t) {
-				wxSizerFlags sizerFlags = wxSizerFlags().Expand().Border(wxALL, 5);
-				float rotErr = RotMatToVec(t.rotation).length();
-				float trErr = t.translation.length();
-				float scErr = std::fabs(t.scale - 1.0f);
-				collPaneBox->Add(new wxStaticText(collapse->GetPane(), wxID_ANY, label), sizerFlags);
-				collPaneBox->Add(new wxStaticText(collapse->GetPane(), wxID_ANY, wxString() << rotErr), sizerFlags);
-				collPaneBox->Add(new wxStaticText(collapse->GetPane(), wxID_ANY, wxString() << trErr), sizerFlags);
-				collPaneBox->Add(new wxStaticText(collapse->GetPane(), wxID_ANY, wxString() << scErr), sizerFlags);
-			}
-			void Finish() {
-				collapse->GetPane()->SetSizerAndFit(collPaneBox);
-				wxScrolledWindow* wndl = wnd;
-				collapse->Bind(wxEVT_COLLAPSIBLEPANE_CHANGED, [wndl](wxCollapsiblePaneEvent&) { wndl->FitInside(); });
-			}
-		};
-
-		// Add a frame for each shape with bad standard bones
-		for (auto& sbbp : shapeBBs) {
-			const std::string &shapeName = sbbp.first;
-			ShapeBadBones& sbb = sbbp.second;
-			auto& bb = sbb.badStandard;
-			if (bb.empty())
-				continue;
-
-			wxStaticBoxSizer* boxSizer = new wxStaticBoxSizer(wxVERTICAL, wnd, wxString::Format(_("Bad standard bones for shape \"%s\""), shapeName));
-			scrollBox->Add(boxSizer, sizerFlags);
-
-			wxString label = wxString::Format(_("%zu bones in shape \"%s\" had inconsistencies between their NIF skin transforms and the standard skeleton:\n"), bb.size(), shapeName);
-
-			auto brit = bb.begin();
-			label << brit->first;
-			++brit;
-
-			while (brit != bb.end()) {
-				label << ", " << brit->first;
-				++brit;
-			}
-
-			wxStaticText* ctrl = new wxStaticText(wnd, -1, label);
-			ctrl->Wrap(wrapPixels);
-			boxSizer->Add(ctrl, sizerFlags);
-
-			wxRadioButton* rb = new wxRadioButton(wnd, wxID_ANY, _("Update skin (recommended)"), wxDefaultPosition, wxDefaultSize, wxRB_GROUP);
-			rb->SetValue(1);
-			rb->Bind(wxEVT_RADIOBUTTON, [&](wxCommandEvent&) {
-				sbb.fixStanSkin = true;
-			});
-			boxSizer->Add(rb, sizerFlags);
-			sbb.fixStanSkin = true;
-
-			CollapsePane bcp(wnd, boxSizer, _("Details"), _("Bone"));
-			for (auto& brp : bb)
-				bcp.AddRow(brp.first, brp.second);
-			bcp.Finish();
-
-			rb = new wxRadioButton(wnd, wxID_ANY, _("Do nothing"));
-			rb->Bind(wxEVT_RADIOBUTTON, [&](wxCommandEvent&) {
-				sbb.fixStanSkin = false;
-			});
-			boxSizer->Add(rb, sizerFlags);
-		}
-
-		// Add a frame for each bad custom bone
-		for (auto& bcbp : badCBs) {
-			const std::string& bone = bcbp.first;
-			BadCustomBone& bcb = bcbp.second;
-
-			wxStaticBoxSizer* boxSizer = new wxStaticBoxSizer(wxVERTICAL, wnd, wxString::Format(_("Bad Custom Bone \"%s\""), bone));
-			scrollBox->Add(boxSizer, sizerFlags);
-
-			wxString label = wxString::Format(_("Custom bone \"%s\" had inconsistent NIF node and skin transforms for the following shapes:\n\""), bone);
-
-			auto bsit = bcb.badShapes.begin();
-			label << *bsit;
-			++bsit;
-
-			while (bsit != bcb.badShapes.end()) {
-				label << "\", \"" << *bsit;
-				++bsit;
-			}
-			label << "\"";
-
-			wxStaticText* ctrl = new wxStaticText(wnd, -1, label);
-			ctrl->Wrap(wrapPixels);
-			boxSizer->Add(ctrl, sizerFlags);
-
-			wxString tnLabel;
-			if (bcb.fixtype == BadCustomBone::TrustNode) {
-				tnLabel = "";
-				if (bcb.goodShapes.size() > 1)
-					tnLabel << _("Trust node and skins \"");
-				else
-					tnLabel << _("Trust node and skin \"");
-				auto gsit = bcb.goodShapes.begin();
-				tnLabel << *gsit;
-				++gsit;
-				while (gsit != bcb.goodShapes.end()) {
-					tnLabel << "\", \"" << *gsit;
-					++gsit;
-				}
-				tnLabel << _("\", and update other skins (recommended)");
-			}
-			else if (bcb.badShapes.size() > 1)
-				tnLabel = _("Trust node, and update skins");
-			else
-				tnLabel = _("Trust node, and update skin");
-			wxRadioButton* rb = new wxRadioButton(wnd, wxID_ANY, tnLabel, wxDefaultPosition, wxDefaultSize, wxRB_GROUP);
-			if (bcb.fixtype == BadCustomBone::TrustNode)
-				rb->SetValue(1);
-			rb->Bind(wxEVT_RADIOBUTTON, [&](wxCommandEvent&) {
-				bcb.fixtype = BadCustomBone::TrustNode;
-			});
-			boxSizer->Add(rb, sizerFlags);
-
-			CollapsePane ncp(wnd, boxSizer, _("Details"), _("Skin"));
-			for (const std::string& shapeName : bcb.badShapes) {
-				MatTransform t = shapeBBs[shapeName].badCustom[bone];
-				ncp.AddRow(shapeName, t);
-			}
-			ncp.Finish();
-
-			for (const std::string& shapeName : bcb.badShapes) {
-				wxString sLabel;
-				sLabel << _("Trust skin \"") << shapeName;
-				if (bcb.badShapes.size() == 1 && bcb.goodShapes.empty())
-					sLabel << _("\", and update node");
-				else
-					sLabel << _("\", and update node and other skins");
-				rb = new wxRadioButton(wnd, wxID_ANY, sLabel);
-				rb->Bind(wxEVT_RADIOBUTTON, [&](wxCommandEvent&) {
-					bcb.fixtype = BadCustomBone::TrustSkin;
-					bcb.trustShape = shapeName;
-				});
-				if (bcb.fixtype == BadCustomBone::TrustSkin && bcb.trustShape == shapeName)
-					rb->SetValue(1);
-				boxSizer->Add(rb, sizerFlags);
-
-				CollapsePane scp(wnd, boxSizer, _("Details"), _("With"));
-				scp.AddRow(_("Node"), shapeBBs[shapeName].badCustom[bone]);
-				for (const std::string& shapeName2 : bcb.badShapes) {
-					if (shapeName == shapeName2)
-						continue;
-					MatTransform skinToBone1, skinToBone2;
-					workAnim.GetXFormSkinToBone(shapeName, bone, skinToBone1);
-					workAnim.GetXFormSkinToBone(shapeName, bone, skinToBone2);
-					MatTransform residual = skinToBone1.ComposeTransforms(skinToBone2.InverseTransform());
-					scp.AddRow(shapeName2, residual);
-				}
-				scp.Finish();
-			}
-
-			rb = new wxRadioButton(wnd, wxID_ANY, _("Do nothing"));
-			rb->Bind(wxEVT_RADIOBUTTON, [&](wxCommandEvent&) {
-				bcb.fixtype = BadCustomBone::DoNothing;
-			});
-			if (bcb.fixtype == BadCustomBone::DoNothing)
-				rb->SetValue(1);
-			boxSizer->Add(rb, sizerFlags);
-		}
-
-		// Finish building the dialog window
-		wnd->SetSizer(scrollBox);
-		wxStdDialogButtonSizer* buttonSizer = new wxStdDialogButtonSizer;
-		buttonSizer->AddButton(new wxButton(&dlg, wxID_OK));
-		buttonSizer->AddButton(new wxButton(&dlg, wxID_CANCEL, _("Fix nothing")));
-		buttonSizer->Realize();
-		topBox->Add(buttonSizer, sizerFlags);
-		dlg.SetSizer(topBox);
-
-		if (dlg.ShowModal() == wxID_CANCEL)
-			return false;
-	}
-
-	// Execute the fixes (recommended defaults, or user's choices if interactive)
-	for (auto& sbbp : shapeBBs) {
+void OutfitProject::FixBadBones(const BadBonesReport& report) {
+	for (auto& sbbp : report.shapeBBs) {
 		const std::string &shapeName = sbbp.first;
-		ShapeBadBones& sbb = sbbp.second;
+		const BadBonesReport::ShapeBadBones& sbb = sbbp.second;
 
 		if (sbb.fixStanSkin)
 			for (auto& brp : sbb.badStandard)
 				workAnim.RecalcXFormSkinToBone(shapeName, brp.first);
 	}
-	for (auto& bcbp : badCBs) {
+	for (auto& bcbp : report.badCBs) {
 		const std::string& bone = bcbp.first;
-		BadCustomBone& bcb = bcbp.second;
-		if (bcb.fixtype == BadCustomBone::TrustSkin) {
+		const BadBonesReport::BadCustomBone& bcb = bcbp.second;
+		if (bcb.fixtype == BadBonesReport::BadCustomBone::TrustSkin) {
 			workAnim.RecalcCustomBoneXFormsFromSkin(bcb.trustShape, bone);
 			// After updating the node's bone-to-global transform, any shapes
 			// that had good skin-to-bone transforms now have bad ones and
@@ -7967,10 +7757,18 @@ bool OutfitProject::CheckForBadBones(bool interactive) {
 			for (const std::string& shapeName : bcb.goodShapes)
 				workAnim.RecalcXFormSkinToBone(shapeName, bone);
 		}
-		if (bcb.fixtype != BadCustomBone::DoNothing)
+		if (bcb.fixtype != BadBonesReport::BadCustomBone::DoNothing)
 			for (const std::string& shapeName : bcb.badShapes)
 				workAnim.RecalcXFormSkinToBone(shapeName, bone);
 	}
+}
+
+bool OutfitProject::CheckForBadBones() {
+	BadBonesReport report = FindBadBones();
+	if (!report.found)
+		return false;
+
+	FixBadBones(report);
 	return true;
 }
 
