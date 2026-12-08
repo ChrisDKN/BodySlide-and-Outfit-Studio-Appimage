@@ -1,6 +1,12 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
+    <Filter Include="BodySlide">
+      <UniqueIdentifier>{95cefcf3-e327-469a-be6b-dc1dad0444ca}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="UI\BodySlide">
+      <UniqueIdentifier>{2a82de98-76d0-4314-b6b5-521ea9963deb}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Physics">
       <UniqueIdentifier>{a3f1c2d4-9b7e-4f21-8c5a-2d6e0b1f4a37}</UniqueIdentifier>
     </Filter>
@@ -43,9 +49,6 @@
     </Filter>
     <Filter Include="Files">
       <UniqueIdentifier>{782be5c1-aa6f-4e54-acb4-c89dc11d2fcb}</UniqueIdentifier>
-    </Filter>
-    <Filter Include="Program">
-      <UniqueIdentifier>{82ef2505-7b08-4871-b498-b758d860f25c}</UniqueIdentifier>
     </Filter>
     <Filter Include="Rendering">
       <UniqueIdentifier>{def5c486-38d5-46f3-87b8-5d17825c309e}</UniqueIdentifier>
@@ -691,6 +694,18 @@
     <ClInclude Include="src\components\SliderSet.h">
       <Filter>Components</Filter>
     </ClInclude>
+    <ClInclude Include="src\components\SliderSetIndex.h">
+      <Filter>Components</Filter>
+    </ClInclude>
+    <ClInclude Include="src\components\SliderSetInheritance.h">
+      <Filter>Components</Filter>
+    </ClInclude>
+    <ClInclude Include="src\components\AddOnSliders.h">
+      <Filter>Components</Filter>
+    </ClInclude>
+    <ClInclude Include="src\components\ConformOptions.h">
+      <Filter>Components</Filter>
+    </ClInclude>
     <ClInclude Include="src\components\Automorph.h">
       <Filter>Components</Filter>
     </ClInclude>
@@ -700,8 +715,11 @@
     <ClInclude Include="src\files\ObjFile.h">
       <Filter>Files</Filter>
     </ClInclude>
-    <ClInclude Include="src\files\ResourceLoader.h">
-      <Filter>Files</Filter>
+    <ClInclude Include="src\render\ResourceLoader.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="src\render\MeshBuffers.h">
+      <Filter>Rendering</Filter>
     </ClInclude>
     <ClInclude Include="src\files\SFMaterialDatabase.h">
       <Filter>Files</Filter>
@@ -730,17 +748,23 @@
     <ClInclude Include="src\files\MaterialFile.h">
       <Filter>Files</Filter>
     </ClInclude>
-    <ClInclude Include="src\program\PresetSaveDialog.h">
-      <Filter>Program</Filter>
+    <ClInclude Include="src\ui\PresetSaveDialog.h">
+      <Filter>UI</Filter>
     </ClInclude>
-    <ClInclude Include="src\program\PreviewWindow.h">
-      <Filter>Program</Filter>
+    <ClInclude Include="src\bodyslide\PreviewWindow.h">
+      <Filter>BodySlide</Filter>
     </ClInclude>
-    <ClInclude Include="src\program\BodySlideApp.h">
-      <Filter>Program</Filter>
+    <ClInclude Include="src\bodyslide\BodySlideApp.h">
+      <Filter>BodySlide</Filter>
     </ClInclude>
-    <ClInclude Include="src\program\GroupManager.h">
-      <Filter>Program</Filter>
+    <ClInclude Include="src\bodyslide\SliderDisplay.h">
+      <Filter>BodySlide</Filter>
+    </ClInclude>
+    <ClInclude Include="src\bodyslide\BodySlideFrame.h">
+      <Filter>BodySlide</Filter>
+    </ClInclude>
+    <ClInclude Include="src\ui\GroupManager.h">
+      <Filter>UI</Filter>
     </ClInclude>
     <ClInclude Include="src\render\GLShader.h">
       <Filter>Rendering</Filter>
@@ -781,23 +805,32 @@
     <ClInclude Include="src\render\GLOffscreenBuffer.h">
       <Filter>Rendering</Filter>
     </ClInclude>
-    <ClInclude Include="src\program\NormalsGenDialog.h">
-      <Filter>Program</Filter>
+    <ClInclude Include="src\ui\bodyslide\NormalsGenDialog.h">
+      <Filter>UI\BodySlide</Filter>
     </ClInclude>
-    <ClInclude Include="src\ui\PreviewPanel.h">
+    <ClInclude Include="src\ui\bodyslide\PreviewPanel.h">
+      <Filter>UI\BodySlide</Filter>
+    </ClInclude>
+    <ClInclude Include="src\ui\wxFavoriteChoice.h">
       <Filter>UI</Filter>
     </ClInclude>
-    <ClInclude Include="src\ui\wxNormalsGenDlg.h">
-      <Filter>UI</Filter>
+    <ClInclude Include="src\ui\bodyslide\wxNormalsGenDlg.h">
+      <Filter>UI\BodySlide</Filter>
     </ClInclude>
     <ClInclude Include="src\components\NormalGenLayers.h">
       <Filter>Components</Filter>
     </ClInclude>
+    <ClInclude Include="src\utils\FileSearchUtil.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
     <ClInclude Include="src\utils\PlatformUtil.h">
       <Filter>Utilities</Filter>
     </ClInclude>
-    <ClInclude Include="src\utils\SettingsDialogShared.h">
-      <Filter>Utilities</Filter>
+    <ClInclude Include="src\ui\SettingsDialogShared.h">
+      <Filter>UI</Filter>
+    </ClInclude>
+    <ClInclude Include="src\ui\AppSetup.h">
+      <Filter>UI</Filter>
     </ClInclude>
     <ClInclude Include="src\utils\StackTrace.h">
       <Filter>Utilities</Filter>
@@ -1830,6 +1863,15 @@
     <ClCompile Include="src\components\SliderSet.cpp">
       <Filter>Components</Filter>
     </ClCompile>
+    <ClCompile Include="src\components\SliderSetIndex.cpp">
+      <Filter>Components</Filter>
+    </ClCompile>
+    <ClCompile Include="src\components\SliderSetInheritance.cpp">
+      <Filter>Components</Filter>
+    </ClCompile>
+    <ClCompile Include="src\components\AddOnSliders.cpp">
+      <Filter>Components</Filter>
+    </ClCompile>
     <ClCompile Include="src\components\Automorph.cpp">
       <Filter>Components</Filter>
     </ClCompile>
@@ -1839,8 +1881,8 @@
     <ClCompile Include="src\files\ObjFile.cpp">
       <Filter>Files</Filter>
     </ClCompile>
-    <ClCompile Include="src\files\ResourceLoader.cpp">
-      <Filter>Files</Filter>
+    <ClCompile Include="src\render\ResourceLoader.cpp">
+      <Filter>Rendering</Filter>
     </ClCompile>
     <ClCompile Include="src\files\SFMaterialDatabase.cpp">
       <Filter>Files</Filter>
@@ -1869,17 +1911,62 @@
     <ClCompile Include="src\files\MaterialFile.cpp">
       <Filter>Files</Filter>
     </ClCompile>
-    <ClCompile Include="src\program\PresetSaveDialog.cpp">
-      <Filter>Program</Filter>
+    <ClCompile Include="src\ui\PresetSaveDialog.cpp">
+      <Filter>UI</Filter>
     </ClCompile>
-    <ClCompile Include="src\program\PreviewWindow.cpp">
-      <Filter>Program</Filter>
+    <ClCompile Include="src\bodyslide\PreviewWindow.cpp">
+      <Filter>BodySlide</Filter>
     </ClCompile>
-    <ClCompile Include="src\program\BodySlideApp.cpp">
-      <Filter>Program</Filter>
+    <ClCompile Include="src\bodyslide\BodySlideApp.cpp">
+      <Filter>BodySlide</Filter>
     </ClCompile>
-    <ClCompile Include="src\program\GroupManager.cpp">
-      <Filter>Program</Filter>
+    <ClCompile Include="src\bodyslide\BodySlideFrameSliders.cpp">
+      <Filter>BodySlide</Filter>
+    </ClCompile>
+    <ClCompile Include="src\bodyslide\BodySlideFramePreview.cpp">
+      <Filter>BodySlide</Filter>
+    </ClCompile>
+    <ClCompile Include="src\bodyslide\BodySlideFrameOutfits.cpp">
+      <Filter>BodySlide</Filter>
+    </ClCompile>
+    <ClCompile Include="src\bodyslide\BodySlideFrameBuild.cpp">
+      <Filter>BodySlide</Filter>
+    </ClCompile>
+    <ClCompile Include="src\bodyslide\BodySlideFrame.cpp">
+      <Filter>BodySlide</Filter>
+    </ClCompile>
+    <ClCompile Include="src\bodyslide\BodySlideAppSliders.cpp">
+      <Filter>BodySlide</Filter>
+    </ClCompile>
+    <ClCompile Include="src\bodyslide\BodySlideAppPreviewMotion.cpp">
+      <Filter>BodySlide</Filter>
+    </ClCompile>
+    <ClCompile Include="src\bodyslide\BodySlideAppPreview.cpp">
+      <Filter>BodySlide</Filter>
+    </ClCompile>
+    <ClCompile Include="src\bodyslide\BodySlideAppPresets.cpp">
+      <Filter>BodySlide</Filter>
+    </ClCompile>
+    <ClCompile Include="src\bodyslide\BodySlideAppOutfits.cpp">
+      <Filter>BodySlide</Filter>
+    </ClCompile>
+    <ClCompile Include="src\bodyslide\BodySlideAppMorphFiles.cpp">
+      <Filter>BodySlide</Filter>
+    </ClCompile>
+    <ClCompile Include="src\bodyslide\BodySlideAppGroups.cpp">
+      <Filter>BodySlide</Filter>
+    </ClCompile>
+    <ClCompile Include="src\bodyslide\BodySlideAppBuildRecords.cpp">
+      <Filter>BodySlide</Filter>
+    </ClCompile>
+    <ClCompile Include="src\bodyslide\BodySlideAppBuild.cpp">
+      <Filter>BodySlide</Filter>
+    </ClCompile>
+    <ClCompile Include="src\bodyslide\SliderDisplay.cpp">
+      <Filter>BodySlide</Filter>
+    </ClCompile>
+    <ClCompile Include="src\ui\GroupManager.cpp">
+      <Filter>UI</Filter>
     </ClCompile>
     <ClCompile Include="src\render\GLSurface.cpp">
       <Filter>Rendering</Filter>
@@ -1920,23 +2007,32 @@
     <ClCompile Include="src\render\MeshBuffers.cpp">
       <Filter>Rendering</Filter>
     </ClCompile>
-    <ClCompile Include="src\program\NormalsGenDialog.cpp">
-      <Filter>Program</Filter>
+    <ClCompile Include="src\ui\bodyslide\NormalsGenDialog.cpp">
+      <Filter>UI\BodySlide</Filter>
     </ClCompile>
-    <ClCompile Include="src\ui\PreviewPanel.cpp">
+    <ClCompile Include="src\ui\bodyslide\PreviewPanel.cpp">
+      <Filter>UI\BodySlide</Filter>
+    </ClCompile>
+    <ClCompile Include="src\ui\wxFavoriteChoice.cpp">
       <Filter>UI</Filter>
     </ClCompile>
-    <ClCompile Include="src\ui\wxNormalsGenDlg.cpp">
-      <Filter>UI</Filter>
+    <ClCompile Include="src\ui\bodyslide\wxNormalsGenDlg.cpp">
+      <Filter>UI\BodySlide</Filter>
     </ClCompile>
     <ClCompile Include="src\components\NormalGenLayers.cpp">
       <Filter>Components</Filter>
     </ClCompile>
+    <ClCompile Include="src\utils\FileSearchUtil.cpp">
+      <Filter>Utilities</Filter>
+    </ClCompile>
     <ClCompile Include="src\utils\PlatformUtil.cpp">
       <Filter>Utilities</Filter>
     </ClCompile>
-    <ClCompile Include="src\utils\SettingsDialogShared.cpp">
-      <Filter>Utilities</Filter>
+    <ClCompile Include="src\ui\SettingsDialogShared.cpp">
+      <Filter>UI</Filter>
+    </ClCompile>
+    <ClCompile Include="src\ui\AppSetup.cpp">
+      <Filter>UI</Filter>
     </ClCompile>
     <ClCompile Include="src\utils\StackTrace.cpp">
       <Filter>Utilities</Filter>
@@ -2177,8 +2273,92 @@
     <ClInclude Include="src\files\GameDataStream.h">
       <Filter>Files</Filter>
     </ClInclude>
+    <ClInclude Include="src\components\MaskOps.h">
+      <Filter>Components</Filter>
+    </ClInclude>
+    <ClInclude Include="src\components\MeshAnalysis.h">
+      <Filter>Components</Filter>
+    </ClInclude>
+    <ClInclude Include="src\components\MeshDeform.h">
+      <Filter>Components</Filter>
+    </ClInclude>
+    <ClInclude Include="src\components\MeshRefine.h">
+      <Filter>Components</Filter>
+    </ClInclude>
+    <ClInclude Include="src\components\PhysicsChains.h">
+      <Filter>Components</Filter>
+    </ClInclude>
+    <ClInclude Include="src\components\PoseFit.h">
+      <Filter>Components</Filter>
+    </ClInclude>
+    <ClInclude Include="src\components\PoseMath.h">
+      <Filter>Components</Filter>
+    </ClInclude>
+    <ClInclude Include="src\components\SurfaceFit.h">
+      <Filter>Components</Filter>
+    </ClInclude>
+    <ClInclude Include="src\components\TextureConvert.h">
+      <Filter>Components</Filter>
+    </ClInclude>
+    <ClInclude Include="src\files\EXRImage.h">
+      <Filter>Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\render\GLHDRiEnvironment.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="src\utils\ProjectUtil.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="src\utils\GameUtil.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="src\utils\MainThreadDispatcher.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
     <ClCompile Include="src\files\GameDataStream.cpp">
       <Filter>Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\components\MaskOps.cpp">
+      <Filter>Components</Filter>
+    </ClCompile>
+    <ClCompile Include="src\components\MeshAnalysis.cpp">
+      <Filter>Components</Filter>
+    </ClCompile>
+    <ClCompile Include="src\components\MeshDeform.cpp">
+      <Filter>Components</Filter>
+    </ClCompile>
+    <ClCompile Include="src\components\MeshRefine.cpp">
+      <Filter>Components</Filter>
+    </ClCompile>
+    <ClCompile Include="src\components\PhysicsChains.cpp">
+      <Filter>Components</Filter>
+    </ClCompile>
+    <ClCompile Include="src\components\PoseFit.cpp">
+      <Filter>Components</Filter>
+    </ClCompile>
+    <ClCompile Include="src\components\PoseMath.cpp">
+      <Filter>Components</Filter>
+    </ClCompile>
+    <ClCompile Include="src\components\SurfaceFit.cpp">
+      <Filter>Components</Filter>
+    </ClCompile>
+    <ClCompile Include="src\components\TextureConvert.cpp">
+      <Filter>Components</Filter>
+    </ClCompile>
+    <ClCompile Include="src\files\EXRImage.cpp">
+      <Filter>Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\render\GLHDRiEnvironment.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
+    <ClCompile Include="src\utils\ProjectUtil.cpp">
+      <Filter>Utilities</Filter>
+    </ClCompile>
+    <ClCompile Include="src\utils\GameUtil.cpp">
+      <Filter>Utilities</Filter>
+    </ClCompile>
+    <ClCompile Include="src\utils\MainThreadDispatcher.cpp">
+      <Filter>Utilities</Filter>
     </ClCompile>
   </ItemGroup>
 </Project>

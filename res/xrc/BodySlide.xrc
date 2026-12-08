@@ -39,10 +39,9 @@
 								<option>1</option>
 								<flag>wxALIGN_CENTER</flag>
 								<border>5</border>
-								<object class="wxChoice" name="outfitChoice">
+								<object class="wxOwnerDrawnComboBox" name="outfitChoice" subclass="wxFavoriteChoice">
+									<style>wxCB_READONLY</style>
 									<tooltip>Select an outfit to modify</tooltip>
-									<selection>0</selection>
-									<content />
 								</object>
 							</object>
 							<object class="sizeritem">
@@ -129,10 +128,9 @@
 								<option>1</option>
 								<flag>wxALIGN_CENTER</flag>
 								<border>5</border>
-								<object class="wxChoice" name="presetChoice">
+								<object class="wxOwnerDrawnComboBox" name="presetChoice" subclass="wxFavoriteChoice">
+									<style>wxCB_READONLY</style>
 									<tooltip>Choose from slider settings presets assigned to groups used by the selected outfit</tooltip>
-									<selection>0</selection>
-									<content />
 								</object>
 							</object>
 							<object class="sizeritem">
@@ -252,8 +250,31 @@
 					</object>
 					<object class="sizeritem">
 						<option>0</option>
+						<flag>wxALIGN_CENTER_VERTICAL</flag>
 						<border>0</border>
-						<object class="unknown" name="dummy" />
+						<object class="wxBoxSizer">
+							<orient>wxHORIZONTAL</orient>
+							<object class="sizeritem">
+								<option>0</option>
+								<flag>wxLEFT|wxRIGHT|wxALIGN_CENTER_VERTICAL</flag>
+								<border>7</border>
+								<object class="wxStaticText" name="lblOutfitBase">
+									<fg>#ffbe5a</fg>
+									<label></label>
+									<hidden>1</hidden>
+								</object>
+							</object>
+							<object class="sizeritem">
+								<option>0</option>
+								<flag>wxLEFT|wxRIGHT|wxALIGN_CENTER_VERTICAL</flag>
+								<border>7</border>
+								<object class="wxStaticText" name="lblOutfitAddOns">
+									<fg>#78beff</fg>
+									<label></label>
+									<hidden>1</hidden>
+								</object>
+							</object>
+						</object>
 					</object>
 					<object class="sizeritem">
 						<option>0</option>
@@ -381,7 +402,7 @@
 					<object class="sizeritem">
 						<cellpos>1,0</cellpos>
 						<cellspan>1,3</cellspan>
-						<flag>wxLEFT</flag>
+						<flag>wxLEFT|wxEXPAND</flag>
 						<border>5</border>
 						<object class="wxBoxSizer">
 							<orient>wxHORIZONTAL</orient>
@@ -397,7 +418,7 @@
 								</object>
 							</object>
 							<object class="sizeritem">
-								<option>1</option>
+								<option>0</option>
 								<flag>wxLEFT</flag>
 								<border>5</border>
 								<object class="wxStaticText" name="conflictLabel">
@@ -415,6 +436,18 @@
 								<object class="wxStaticText" name="conflictInfo">
 									<fg>#c8c8d8</fg>
 									<label>(right-click to view alternatives)</label>
+									<wrap>-1</wrap>
+									<hidden>1</hidden>
+								</object>
+							</object>
+							<object class="sizeritem">
+								<option>1</option>
+								<flag>wxLEFT|wxRIGHT</flag>
+								<border>10</border>
+								<object class="wxStaticText" name="buildInfo">
+									<style>wxST_ELLIPSIZE_END</style>
+									<fg>#c8c8c8</fg>
+									<label></label>
 									<wrap>-1</wrap>
 									<hidden>1</hidden>
 								</object>
@@ -464,6 +497,16 @@
 											<label>Force Body Normals</label>
 											<tooltip>Adds normal and tangent data to the body meshes (including bodies within outfits) for Skyrim. Use this only if you have a tangent space body mod.</tooltip>
 											<hidden>1</hidden>
+										</object>
+									</object>
+									<object class="sizeritem">
+										<option>0</option>
+										<flag>wxALL</flag>
+										<border>0</border>
+										<object class="wxCheckBox" name="cbConformAddOns">
+											<fg>#c8c8c8</fg>
+											<label>Conform Add-on Sliders</label>
+											<tooltip>Gives outfits the sliders of their body's add-ons that they don't have, conformed like Conform in Outfit Studio does. The results can be rough for big changes, the sliders are marked in orange. Add-ons of outfits with handcrafted sliders take their place.</tooltip>
 										</object>
 									</object>
 									<object class="sizeritem">
@@ -641,6 +684,15 @@
 		</object>
 		<object class="wxMenuItem" name="batchBuildInvert">
 			<label>Invert Selection</label>
+		</object>
+		<object class="separator" />
+		<object class="wxMenuItem" name="batchBuildBuilt">
+			<label>Select Built</label>
+			<help>Select the outfits last built to the output folder</help>
+		</object>
+		<object class="wxMenuItem" name="batchBuildNotBuilt">
+			<label>Select Not Built With This Preset</label>
+			<help>Select the default choices, except the ones last built with the current preset</help>
 		</object>
 	</object>
 	<object class="wxMenu" name="menuFileCollision">

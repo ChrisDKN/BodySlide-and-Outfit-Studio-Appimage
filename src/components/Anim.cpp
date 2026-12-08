@@ -4,14 +4,13 @@ See the included LICENSE file
 */
 
 #include "Anim.h"
+#include "utils/ConfigurationManager.h"
 #include "NifUtil.hpp"
-#include "../utils/StringStuff.h"
+#include "utils/StringStuff.h"
+#include <algorithm>
 #include <unordered_set>
 #include <wx/filename.h>
 #include <wx/log.h>
-#include <wx/msgdlg.h>
-
-extern ConfigurationManager Config;
 
 using namespace nifly;
 
@@ -27,7 +26,7 @@ bool AnimInfo::AddShapeBone(const std::string& shape, const std::string& boneNam
 
 	skin.boneNames[boneName] = shapeBones[shape].size();
 	shapeBones[shape].push_back(boneName);
-	AnimSkeleton::getInstance().RefBone(boneName);
+	GetSkeleton().RefBone(boneName);
 	if (bind)
 		SetXFormSkinToBone(shape, boneName, *bind);
 	else
@@ -36,7 +35,7 @@ bool AnimInfo::AddShapeBone(const std::string& shape, const std::string& boneNam
 }
 
 bool AnimInfo::LacksSkeletonBind(const std::string& boneName) const {
-	return refNif && refNif->GetHeader().GetVersion().IsSF() && !AnimSkeleton::getInstance().GetBonePtr(boneName);
+	return refNif && refNif->GetHeader().GetVersion().IsSF() && !GetSkeleton().GetBonePtr(boneName);
 }
 
 std::optional<MatTransform> AnimInfo::BindFromShape(const std::string& sourceShape, const std::string& targetShape, const std::string& boneName) const {
@@ -84,10 +83,10 @@ bool AnimInfo::RemoveShapeBone(const std::string& shape, const std::string& bone
 	bones.erase(std::remove(bones.begin(), bones.end(), boneName), bones.end());
 	shapeSkinning[shape].RemoveBone(boneName);
 
-	AnimSkeleton::getInstance().ReleaseBone(boneName);
+	GetSkeleton().ReleaseBone(boneName);
 
 	if (refNif && refNif->IsValid()) {
-		if (AnimSkeleton::getInstance().GetBoneRefCount(boneName) <= 0) {
+		if (GetSkeleton().GetBoneRefCount(boneName) <= 0) {
 			if (refNif->CanDeleteNode(boneName))
 				refNif->DeleteNode(boneName);
 		}
@@ -100,9 +99,9 @@ void AnimInfo::Clear() {
 	if (refNif && refNif->IsValid()) {
 		for (auto& shapeBoneList : shapeBones) {
 			for (auto& boneName : shapeBoneList.second) {
-				AnimSkeleton::getInstance().ReleaseBone(boneName);
+				GetSkeleton().ReleaseBone(boneName);
 
-				if (AnimSkeleton::getInstance().GetBoneRefCount(boneName) <= 0) {
+				if (GetSkeleton().GetBoneRefCount(boneName) <= 0) {
 					if (refNif->CanDeleteNode(boneName))
 						refNif->DeleteNode(boneName);
 				}
@@ -118,7 +117,7 @@ void AnimInfo::Clear() {
 	else {
 		for (auto& shapeBoneList : shapeBones)
 			for (auto& boneName : shapeBoneList.second)
-				AnimSkeleton::getInstance().ReleaseBone(boneName);
+				GetSkeleton().ReleaseBone(boneName);
 
 		shapeSkinning.clear();
 		shapeBones.clear();
@@ -130,10 +129,10 @@ void AnimInfo::ClearShape(const std::string& shape) {
 		return;
 
 	for (auto& boneName : shapeBones[shape]) {
-		AnimSkeleton::getInstance().ReleaseBone(boneName);
+		GetSkeleton().ReleaseBone(boneName);
 
 		if (refNif && refNif->IsValid()) {
-			if (AnimSkeleton::getInstance().GetBoneRefCount(boneName) <= 0) {
+			if (GetSkeleton().GetBoneRefCount(boneName) <= 0) {
 				if (refNif->CanDeleteNode(boneName))
 					refNif->DeleteNode(boneName);
 			}
@@ -175,10 +174,12 @@ void AnimWeight::LoadFromNif(NifFile* loadFromFile, NiShape* shape, const int& i
 	loadFromFile->GetShapeBoneBounds(shape, index, bounds);
 }
 
-void AnimSkin::LoadFromNif(NifFile* loadFromFile, NiShape* shape) {
+void AnimSkin::LoadFromNif(NifFile* loadFromFile, NiShape* shape, AnimSkeleton& skeleton) {
 	bool gotGTS = loadFromFile->GetShapeTransformGlobalToSkin(shape, xformGlobalToSkin);
+	// SF BSGeometry binds by SkinAttach names, even when a node shares a bone's name
 	std::vector<int> idList;
-	loadFromFile->GetShapeBoneIDList(shape, idList);
+	if (!shape->HasType<BSGeometry>())
+		loadFromFile->GetShapeBoneIDList(shape, idList);
 
 	int newID = 0;
 	std::vector<MatTransform> eachXformGlobalToSkin;
@@ -190,7 +191,7 @@ void AnimSkin::LoadFromNif(NifFile* loadFromFile, NiShape* shape) {
 		boneNames[node->name.get()] = newID;
 		if (!gotGTS) {
 			MatTransform xformBoneToGlobal;
-			if (AnimSkeleton::getInstance().GetBoneTransformToGlobal(node->name.get(), xformBoneToGlobal)) {
+			if (skeleton.GetBoneTransformToGlobal(node->name.get(), xformBoneToGlobal)) {
 				eachXformGlobalToSkin.push_back(xformBoneToGlobal.ComposeTransforms(boneWeights[newID].xformSkinToBone).InverseTransform());
 			}
 		}
@@ -206,7 +207,7 @@ void AnimSkin::LoadFromNif(NifFile* loadFromFile, NiShape* shape) {
 			boneNames[bn] = newID;
 			if (!gotGTS) {
 				MatTransform xformBoneToGlobal;
-				if (AnimSkeleton::getInstance().GetBoneTransformToGlobal(bn, xformBoneToGlobal)) {
+				if (skeleton.GetBoneTransformToGlobal(bn, xformBoneToGlobal)) {
 					eachXformGlobalToSkin.push_back(xformBoneToGlobal.ComposeTransforms(boneWeights[newID].xformSkinToBone).InverseTransform());
 				}
 			}
@@ -246,24 +247,24 @@ bool AnimInfo::LoadFromNif(NifFile* nif, NiShape* shape, bool newRefNif) {
 	}
 
 	for (auto& bn : boneNames) {
-		if (!AnimSkeleton::getInstance().RefBone(bn)) {
-			AnimBone* cstm = AnimSkeleton::getInstance().LoadCustomBoneFromNif(nif, bn);
+		if (!GetSkeleton().RefBone(bn)) {
+			AnimBone* cstm = GetSkeleton().LoadCustomBoneFromNif(nif, bn);
 			if (!cstm) {
 				// SF body NIFs have no bone NiNodes — look up in the reference skeleton
-				NifFile& skelNif = AnimSkeleton::getInstance().refSkeletonNif;
-				cstm = AnimSkeleton::getInstance().LoadCustomBoneFromNif(&skelNif, bn);
+				NifFile& skelNif = GetSkeleton().refSkeletonNif;
+				cstm = GetSkeleton().LoadCustomBoneFromNif(&skelNif, bn);
 			}
 			if (cstm) {
 				if (!cstm->isStandardBone)
 					nonRefBones += bn + "\n";
-				AnimSkeleton::getInstance().RefBone(bn);
+				GetSkeleton().RefBone(bn);
 			}
 		}
 
 		shapeBones[shapeName].push_back(bn);
 	}
 
-	shapeSkinning[shapeName].LoadFromNif(nif, shape);
+	shapeSkinning[shapeName].LoadFromNif(nif, shape, GetSkeleton());
 
 	if (!nonRefBones.empty())
 		wxLogMessage("Bones in shape '%s' not found in reference skeleton and added as custom bones:\n%s", shapeName, nonRefBones);
@@ -277,19 +278,46 @@ bool AnimInfo::CloneShape(NifFile* nif, NiShape* shape, const std::string& newSh
 
 	std::string shapeName = shape->name.get();
 
+	// The working NIF's bone list is only rewritten on export, so it misses bones that were
+	// added or removed since loading. Take the live list, whose order matches the skin's bone indices.
 	std::vector<std::string> boneNames;
-	if (!nif->GetShapeBoneList(shape, boneNames)) {
+	auto liveBones = shapeBones.find(shapeName);
+	if (liveBones != shapeBones.end())
+		boneNames = liveBones->second;
+	else if (!nif->GetShapeBoneList(shape, boneNames)) {
 		wxLogWarning("No skinning found in shape '%s'.", shapeName);
 		return false;
 	}
 
+	auto& newBones = shapeBones[newShape];
 	for (auto& bn : boneNames) {
-		AnimSkeleton::getInstance().RefBone(bn);
-		shapeBones[newShape].push_back(bn);
+		GetSkeleton().RefBone(bn);
+		newBones.push_back(bn);
 	}
 
 	shapeSkinning[newShape] = shapeSkinning[shapeName];
 	return true;
+}
+
+void AnimInfo::SetShapeSkin(const std::string& shape, const std::vector<std::string>& bones, const AnimSkin& skin) {
+	std::vector<std::string> oldBones = std::move(shapeBones[shape]);
+
+	// Reference the new bones first, so the ones in both lists never drop to zero
+	for (auto& bn : bones)
+		skeleton->RefBone(bn);
+
+	shapeBones[shape] = bones;
+	shapeSkinning[shape] = skin;
+
+	for (auto& bn : oldBones) {
+		skeleton->ReleaseBone(bn);
+
+		// Like RemoveShapeBone, drop nodes that no shape uses anymore
+		if (refNif && refNif->IsValid() && skeleton->GetBoneRefCount(bn) <= 0) {
+			if (refNif->CanDeleteNode(bn))
+				refNif->DeleteNode(bn);
+		}
+	}
 }
 
 int AnimInfo::GetShapeBoneIndex(const std::string& shapeName, const std::string& boneName) const {
@@ -350,7 +378,7 @@ void AnimInfo::RecalcXFormSkinToBone(const std::string& shape, const std::string
 	// then inverting
 	MatTransform xformGlobalToSkin = shapeSkinning[shape].xformGlobalToSkin;
 	MatTransform xformBoneToGlobal;
-	const bool known = AnimSkeleton::getInstance().GetBoneTransformToGlobal(boneName, xformBoneToGlobal);
+	const bool known = GetSkeleton().GetBoneTransformToGlobal(boneName, xformBoneToGlobal);
 	MatTransform xformBoneToSkin = xformGlobalToSkin.ComposeTransforms(xformBoneToGlobal);
 	SetXFormSkinToBone(shape, boneName, xformBoneToSkin.InverseTransform());
 
@@ -391,7 +419,7 @@ bool AnimInfo::BoneHasInconsistentTransforms(const std::string& shape, const std
 		return false;
 	const AnimWeight& aw = skin.boneWeights.at(bnit->second);
 
-	const AnimBone* animB = AnimSkeleton::getInstance().GetBonePtr(bone);
+	const AnimBone* animB = GetSkeleton().GetBonePtr(bone);
 	if (!animB)
 		return false;
 
@@ -406,7 +434,7 @@ bool AnimInfo::BoneHasInconsistentTransforms(const std::string& shape, const std
 void AnimInfo::FindBonesWithInconsistentTransforms(const std::string& shape, std::unordered_map<std::string, MatTransform>& badStandard, std::unordered_map<std::string, MatTransform>& badCustom) {
 	AnimSkin& skin = shapeSkinning[shape];
 	for (auto& boneName : skin.boneNames) {
-		AnimBone* animB = AnimSkeleton::getInstance().GetBonePtr(boneName.first);
+		AnimBone* animB = GetSkeleton().GetBonePtr(boneName.first);
 		if (!animB)
 			continue;
 		AnimWeight& aw = skin.boneWeights[boneName.second];
@@ -427,7 +455,7 @@ void AnimInfo::FindBonesWithInconsistentTransforms(const std::string& shape, std
 }
 
 void AnimInfo::RecalcCustomBoneXFormsFromSkin(const std::string& shape, const std::string& boneName) {
-	AnimBone* bptr = AnimSkeleton::getInstance().GetBonePtr(boneName);
+	AnimBone* bptr = GetSkeleton().GetBonePtr(boneName);
 	if (!bptr)
 		return;	// Shouldn't be possible
 	// Calculate boneToGlobal by composing:
@@ -535,7 +563,7 @@ void AnimInfo::WriteNodesToNif(NifFile* nif, const std::string& shapeException) 
 	std::unordered_set<const AnimBone*> neededBones;
 	for (auto& bones : shapeBones) {
 		for (auto& bone : bones.second) {
-			const AnimBone* bptr = AnimSkeleton::getInstance().GetBonePtr(bone);
+			const AnimBone* bptr = GetSkeleton().GetBonePtr(bone);
 			if (!bptr)
 				continue;
 
@@ -599,7 +627,7 @@ void AnimInfo::WriteNodesToNif(NifFile* nif, const std::string& shapeException) 
 	// Set the node-to-parent transform for every standard-bone node,
 	// even ones we don't use.
 	for (NiNode* node : nif->GetNodes()) {
-		const AnimBone* bptr = AnimSkeleton::getInstance().GetBonePtr(node->name.get());
+		const AnimBone* bptr = GetSkeleton().GetBonePtr(node->name.get());
 		if (!bptr)
 			continue; // Don't touch bones we don't know about
 		if (!bptr->isStandardBone)
@@ -614,7 +642,7 @@ void AnimInfo::WriteNodesToNif(NifFile* nif, const std::string& shapeException) 
 		else {
 			// The parent node does not match our skeletal structure, so we
 			// must calculate the transform.
-			const AnimBone* nparent = AnimSkeleton::getInstance().GetBonePtr(pNode->name.get());
+			const AnimBone* nparent = GetSkeleton().GetBonePtr(pNode->name.get());
 			if (nparent) {
 				MatTransform p2g = nparent->xformToGlobal;
 				// Now compose: bone cs -> global cs -> parent node's bone cs
@@ -627,7 +655,35 @@ void AnimInfo::WriteNodesToNif(NifFile* nif, const std::string& shapeException) 
 	}
 }
 
-bool AnimInfo::WriteToNif(NifFile* nif, const std::string& shapeException) {
+uint8_t AnimInfo::GetMostBonesPerVertex(const std::string& shapeName) const {
+	auto skin = shapeSkinning.find(shapeName);
+	if (skin == shapeSkinning.end())
+		return 0;
+
+	// Rounds to 0 in the 16 bit weights of a Starfield mesh
+	constexpr float minWeight = 0.5f / 65535.0f;
+
+	std::vector<uint8_t> boneCounts;
+	uint8_t most = 0;
+	for (auto& bw : skin->second.boneWeights) {
+		for (auto& vw : bw.second.weights) {
+			if (vw.second < minWeight)
+				continue;
+
+			if (vw.first >= boneCounts.size())
+				boneCounts.resize(vw.first + 1, 0);
+
+			uint8_t& count = boneCounts[vw.first];
+			if (count < 0xFF)
+				count++;
+			most = std::max(most, count);
+		}
+	}
+
+	return most;
+}
+
+bool AnimInfo::WriteToNif(NifFile* nif, const std::string& shapeException, const std::function<uint8_t(const std::string&)>& lockedBonesPerVertex) {
 	// Add/remove nodes and set transforms
 	WriteNodesToNif(nif, shapeException);
 
@@ -641,7 +697,7 @@ bool AnimInfo::WriteToNif(NifFile* nif, const std::string& shapeException) {
 			if (boneIDMap.find(bone) != boneIDMap.end())
 				continue;
 
-			const AnimBone* bptr = AnimSkeleton::getInstance().GetBonePtr(bone);
+			const AnimBone* bptr = GetSkeleton().GetBonePtr(bone);
 			if (!bptr)
 				continue;
 
@@ -693,7 +749,7 @@ bool AnimInfo::WriteToNif(NifFile* nif, const std::string& shapeException) {
 
 		std::unordered_map<uint16_t, VertexBoneWeights> vertWeights;
 		for (auto& boneName : shapeBoneList.second) {
-			AnimBone* bptr = AnimSkeleton::getInstance().GetBonePtr(boneName);
+			AnimBone* bptr = GetSkeleton().GetBonePtr(boneName);
 
 			int bid = GetShapeBoneIndex(shapeBoneList.first, boneName);
 			AnimWeight& bw = shapeSkinning[shapeBoneList.first].boneWeights[bid];
@@ -710,6 +766,15 @@ bool AnimInfo::WriteToNif(NifFile* nif, const std::string& shapeException) {
 
 			if (CalcShapeSkinBounds(shapeBoneList.first, bid))
 				nif->SetShapeBoneBounds(shapeBoneList.first, bid, bw.bounds);
+		}
+
+		if (isSFShape) {
+			// Each Starfield mesh stores its own number of bones per vertex
+			uint8_t bonesPerVertex = lockedBonesPerVertex ? lockedBonesPerVertex(shapeBoneList.first) : 0;
+			if (bonesPerVertex == 0)
+				bonesPerVertex = std::max<uint8_t>(GetMostBonesPerVertex(shapeBoneList.first), 1);
+
+			nif->SetShapeBonesPerVertex(shape, std::min(bonesPerVertex, nif->GetShapeMaxBonesPerVertex(shape)));
 		}
 
 		if (isBSShape) {
@@ -786,7 +851,7 @@ void AnimInfo::SwapBonesLR(const std::string& shapeName) {
 	auto shapeSkinningIt = shapeSkinning.find(shapeName);
 	if (shapeBonesIt != shapeBones.end() && shapeSkinningIt != shapeSkinning.end()) {
 		std::vector<std::string> boneNames;
-		AnimSkeleton::getInstance().GetBoneNames(boneNames);
+		GetSkeleton().GetBoneNames(boneNames);
 
 		std::vector<std::pair<std::string, std::string>> pairs;
 		std::vector<std::string> singles;
@@ -891,7 +956,7 @@ void AnimInfo::SetTransformGlobalToShape(NiShape* shape, const MatTransform& new
         SetTransformShapeToGlobal(shape, newGlobalToShape.InverseTransform());
 }
 
-AnimBone& AnimBone::LoadFromNif(NifFile* skeletonNif, uint32_t srcBlock, AnimBone* inParent) {
+AnimBone& AnimBone::LoadFromNif(AnimSkeleton& skeleton, NifFile* skeletonNif, uint32_t srcBlock, AnimBone* inParent) {
 	parent = inParent;
 	isStandardBone = false;
 	auto node = skeletonNif->GetHeader().GetBlock<NiNode>(srcBlock);
@@ -908,9 +973,9 @@ AnimBone& AnimBone::LoadFromNif(NifFile* skeletonNif, uint32_t srcBlock, AnimBon
 		std::string name = skeletonNif->GetNodeName(child.index);
 		if (!name.empty()) {
 			if (name == "_unnamed_")
-				name = AnimSkeleton::getInstance().GenerateBoneName();
+				name = skeleton.GenerateBoneName();
 
-			AnimBone& bone = AnimSkeleton::getInstance().AddStandardBone(name).LoadFromNif(skeletonNif, child.index, this);
+			AnimBone& bone = skeleton.AddStandardBone(name).LoadFromNif(skeleton, skeletonNif, child.index, this);
 			children.push_back(&bone);
 		}
 	}
@@ -936,13 +1001,14 @@ void AnimSkeleton::Clear() {
 	unknownCount = 0;
 }
 
-int AnimSkeleton::LoadFromNif(const std::string& fileName) {
+int AnimSkeleton::LoadFromNif(const std::string& fileName, wxString* errorMessage) {
 	Clear();
 
 	int error = refSkeletonNif.Load(fileName);
 	if (error) {
 		wxLogError("Failed to load skeleton '%s'!", fileName);
-		wxMessageBox(wxString::Format(_("Failed to load skeleton '%s'!"), fileName));
+		if (errorMessage)
+			*errorMessage = wxString::Format(_("Failed to load skeleton '%s'!"), fileName);
 		return 1;
 	}
 
@@ -950,14 +1016,15 @@ int AnimSkeleton::LoadFromNif(const std::string& fileName) {
 	uint32_t nodeID = refSkeletonNif.GetBlockID(refSkeletonNif.FindBlockByName<NiNode>(rootBone));
 	if (nodeID == 0xFFFFFFFF) {
 		wxLogError("Root '%s' not found in skeleton '%s'!", rootBone, fileName);
-		wxMessageBox(wxString::Format(_("Root '%s' not found in skeleton '%s'!"), rootBone, fileName));
+		if (errorMessage)
+			*errorMessage = wxString::Format(_("Root '%s' not found in skeleton '%s'!"), rootBone, fileName);
 		return 2;
 	}
 
 	allBones.clear();
 	customBones.clear();
 
-	AddStandardBone(rootBone).LoadFromNif(&refSkeletonNif, nodeID, nullptr);
+	AddStandardBone(rootBone).LoadFromNif(*this, &refSkeletonNif, nodeID, nullptr);
 	wxLogMessage("Loaded skeleton '%s' with root '%s'.", fileName, rootBone);
 	return 0;
 }
@@ -989,7 +1056,7 @@ AnimBone* AnimSkeleton::LoadCustomBoneFromNif(NifFile* nif, const std::string& b
 	}
 	if (!parentBone)
 		parentBone = GetRootBonePtr();
-	AnimBone& cstm = AnimSkeleton::getInstance().AddCustomBone(boneName);
+	AnimBone& cstm = AddCustomBone(boneName);
 	cstm.SetTransformBoneToParent(node->GetTransformToParent());
 	cstm.SetParentBone(parentBone);
 	return &cstm;
@@ -1168,23 +1235,55 @@ bool AnimBone::IsFullyUnposed() {
 	return IsUnposed();
 }
 
-int LoadDefaultSkeletonReference() {
-	std::string defSkelFile = Config["Anim/DefaultSkeletonReference"];
-	if (wxFileName(wxString::FromUTF8(defSkelFile)).IsRelative())
-		return AnimSkeleton::getInstance().LoadFromNif(Config["AppDir"] + PathSepStr + defSkelFile);
-
-	return AnimSkeleton::getInstance().LoadFromNif(defSkelFile);
+MatTransform MirrorTransformX(const MatTransform& xform) {
+	// M * xform * M with M = diag(-1, 1, 1)
+	MatTransform mirrored = xform;
+	mirrored.translation.x = -mirrored.translation.x;
+	mirrored.rotation[0].y = -mirrored.rotation[0].y;
+	mirrored.rotation[0].z = -mirrored.rotation[0].z;
+	mirrored.rotation[1].x = -mirrored.rotation[1].x;
+	mirrored.rotation[2].x = -mirrored.rotation[2].x;
+	return mirrored;
 }
 
-void ApplySkinningToVerts(AnimInfo& anim, NiShape* shape, bool isSF, const AnimPoseOverrideMap* poseOverrides, std::vector<Vector3>& verts) {
+std::vector<AnimBone*> SortBonesParentsFirst(std::vector<AnimBone*> bones) {
+	auto depth = [](const AnimBone* bone) {
+		int d = 0;
+		for (const AnimBone* p = bone->parent; p; p = p->parent)
+			++d;
+		return d;
+	};
+
+	std::stable_sort(bones.begin(), bones.end(), [&](const AnimBone* a, const AnimBone* b) { return depth(a) < depth(b); });
+	return bones;
+}
+
+int LoadDefaultSkeletonReference(AnimSkeleton& skeleton, wxString* errorMessage) {
+	std::string defSkelFile = Config["Anim/DefaultSkeletonReference"];
+	if (wxFileName(wxString::FromUTF8(defSkelFile)).IsRelative())
+		return skeleton.LoadFromNif(Config["AppDir"] + PathSepStr + defSkelFile, errorMessage);
+
+	return skeleton.LoadFromNif(defSkelFile, errorMessage);
+}
+
+void ApplySkinningToVerts(AnimInfo& anim,
+						  NiShape* shape,
+						  bool isSF,
+						  const AnimPoseOverrideMap* poseOverrides,
+						  std::vector<Vector3>& verts,
+						  std::vector<Matrix3>* outRotations) {
 	size_t nv = verts.size();
 	std::vector<Vector3> pv(nv);
 	std::vector<float> wv(nv, 0.0f);
+
+	// Rotations are summed, so they start at zero
+	if (outRotations)
+		outRotations->assign(nv, Matrix3() * 0.0f);
 	AnimSkin& animSkin = anim.shapeSkinning[shape->name.get()];
 	MatTransform globalToSkin = anim.GetTransformGlobalToShape(shape);
 
 	for (auto& boneNamesIt : animSkin.boneNames) {
-		AnimBone* animB = AnimSkeleton::getInstance().GetBonePtr(boneNamesIt.first);
+		AnimBone* animB = anim.GetSkeleton().GetBonePtr(boneNamesIt.first);
 		if (animB) {
 			AnimWeight& animW = animSkin.boneWeights[boneNamesIt.second];
 
@@ -1210,14 +1309,19 @@ void ApplySkinningToVerts(AnimInfo& anim, NiShape* shape, bool isSF, const AnimP
 				float w = wIt.second;
 				pv[ind] += w * transform.ApplyTransform(verts[ind]);
 				wv[ind] += w;
+				if (outRotations)
+					(*outRotations)[ind] += transform.rotation * w;
 			}
 		}
 	}
 
 	// Check if total weight for each vertex was 1
 	for (size_t ind = 0; ind < nv; ++ind) {
-		if (wv[ind] < EPSILON) // If weights are missing for this vertex
+		if (wv[ind] < EPSILON) { // If weights are missing for this vertex
 			pv[ind] = verts[ind];
+			if (outRotations)
+				(*outRotations)[ind] = Matrix3();
+		}
 		else if (std::fabs(wv[ind] - 1.0f) >= EPSILON) // If weights are bad for this vertex
 			pv[ind] /= wv[ind];
 		// else do nothing because weights totaled 1.

@@ -13,10 +13,7 @@ using namespace nifly;
 
 Mesh::Mesh() {}
 
-Mesh::~Mesh() {
-	if (releaseBuffers)
-		releaseBuffers(*this);
-}
+Mesh::~Mesh() {}
 
 std::unique_ptr<Mesh> Mesh::CreateFromShape(NifFile* nif, const std::string& shapeName) {
 	auto shape = nif->FindBlockByName<NiShape>(shapeName);
@@ -155,16 +152,16 @@ std::unique_ptr<Mesh> Mesh::CreateFromShape(NifFile* nif, const std::string& sha
 		switch (drawMode) {
 			case DRAW_CW:
 				m->doublesided = false;
-				m->cullMode = GL_FRONT;
+				m->cullMode = CullMode::Front;
 				break;
 			case DRAW_BOTH:
 				m->doublesided = true;
-				m->cullMode = GL_BACK;
+				m->cullMode = CullMode::Back;
 				break;
 			case DRAW_CCW:
 			default:
 				m->doublesided = false;
-				m->cullMode = GL_BACK;
+				m->cullMode = CullMode::Back;
 				break;
 		}
 	}
@@ -201,7 +198,7 @@ std::unique_ptr<Mesh> Mesh::CreateFromShape(NifFile* nif, const std::string& sha
 	for (int i = 0; i < m->nVerts; i++)
 		m->verts[i] = Mesh::TransformPosNifToMesh(nifVerts[i]);
 
-	if (nifUvs && !nifUvs->empty()) {
+	if (nifUvs && nifUvs->size() == static_cast<size_t>(m->nVerts) && m->nVerts > 0) {
 		for (int i = 0; i < m->nVerts; i++) {
 			m->texcoord[i].u = (*nifUvs)[i].u;
 			m->texcoord[i].v = (*nifUvs)[i].v;
@@ -222,7 +219,7 @@ std::unique_ptr<Mesh> Mesh::CreateFromShape(NifFile* nif, const std::string& sha
 	for (int t = 0; t < m->nTris; t++)
 		m->tris[t] = nifTris[t];
 
-	if (!nifNorms || nifNorms->empty()) {
+	if (!nifNorms || nifNorms->size() != static_cast<size_t>(m->nVerts)) {
 		// Calc weldVerts and normals
 		m->SmoothNormals();
 	}
@@ -244,13 +241,18 @@ std::unique_ptr<Mesh> Mesh::CreateFromShape(NifFile* nif, const std::string& sha
 	}
 
 	std::vector<Color4> vColors;
-	if (nif->GetColorsForShape(shape, vColors)) {
+	if (nif->GetColorsForShape(shape, vColors) && vColors.size() == static_cast<size_t>(m->nVerts)) {
 		for (size_t v = 0; v < vColors.size(); v++) {
 			m->vcolors[v].x = vColors.at(v).r;
 			m->vcolors[v].y = vColors.at(v).g;
 			m->vcolors[v].z = vColors.at(v).b;
 			m->valpha[v] = vColors.at(v).a;
 		}
+	}
+	else if (m->nVerts > 0) {
+		// Without vertex colors the shape renders as if they were all white
+		m->ColorFill(Vector3(1.0f, 1.0f, 1.0f));
+		m->AlphaFill(1.0f);
 	}
 
 	m->CalcTangentSpace();
@@ -801,6 +803,51 @@ void Mesh::ColorChannelFill(int channel, float value) {
 	}
 
 	queueUpdate[UpdateType::VertexColors] = true;
+}
+
+void Mesh::SetPoseRotations(const std::vector<Matrix3>& rotations) {
+	if (!modelSpace || rotations.size() != static_cast<size_t>(nVerts)) {
+		ClearPoseRotations();
+		return;
+	}
+
+	if (!poseRotations)
+		poseRotations = std::make_unique<glm::vec4[]>(nVerts);
+
+	// The same change of axes as xformNifToMesh, which is its own inverse
+	const Matrix3& nifToMesh = xformNifToMesh.rotation;
+
+	for (int i = 0; i < nVerts; i++) {
+		Matrix3 r = nifToMesh * rotations[i] * nifToMesh;
+
+		// Blending the bones of a vertex leaves no proper rotation, so it's made one again
+		Vector3 x(r[0][0], r[1][0], r[2][0]);
+		Vector3 y(r[0][1], r[1][1], r[2][1]);
+		Vector3 z = x.cross(y);
+		if (x.IsZero(true) || z.IsZero(true)) {
+			poseRotations[i] = glm::vec4(0.0f, 0.0f, 0.0f, 1.0f);
+			continue;
+		}
+
+		x.Normalize();
+		z.Normalize();
+		y = z.cross(x);
+
+		glm::quat q = glm::quat_cast(glm::mat3(glm::vec3(x.x, x.y, x.z), glm::vec3(y.x, y.y, y.z), glm::vec3(z.x, z.y, z.z)));
+
+		// Neighboring vertices get interpolated across their triangles, so all of them take the same sign
+		if (q.w < 0.0f)
+			q = -q;
+
+		poseRotations[i] = glm::vec4(q.x, q.y, q.z, q.w);
+	}
+
+	queueUpdate[UpdateType::PoseRotations] = true;
+}
+
+void Mesh::ClearPoseRotations() {
+	poseRotations.reset();
+	queueUpdate[UpdateType::PoseRotations] = false;
 }
 
 void Mesh::CalcTangentSpace() {

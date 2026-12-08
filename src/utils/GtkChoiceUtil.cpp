@@ -9,6 +9,7 @@ See the included LICENSE file
 
 #include <wx/app.h>
 #include <wx/arrstr.h>
+#include <wx/choice.h>
 #include <wx/dialog.h>
 #include <wx/dc.h>
 #include <wx/intl.h>
@@ -20,6 +21,8 @@ See the included LICENSE file
 #include <wx/vlbox.h>
 
 #include <gtk/gtk.h>
+
+#include <vector>
 
 namespace {
 
@@ -200,53 +203,6 @@ void FindToggleButton(GtkWidget* child, gpointer data) {
 } // namespace
 
 namespace GtkChoiceUtil {
-
-bool BulkSetItems(wxChoice* choice, const std::vector<wxString>& items) {
-	if (!choice)
-		return false;
-
-	auto* combo = static_cast<GtkWidget*>(choice->GetHandle());
-	if (!combo || !GTK_IS_COMBO_BOX(combo))
-		return false;
-
-	GtkTreeModel* model = gtk_combo_box_get_model(GTK_COMBO_BOX(combo));
-	if (!model || !GTK_IS_LIST_STORE(model))
-		return false;
-
-	// wxChoice puts the label in the first string column and client data, when
-	// there is any, in a separate pointer column.
-	int textColumn = -1;
-	const int columnCount = gtk_tree_model_get_n_columns(model);
-	for (int col = 0; col < columnCount; col++) {
-		if (gtk_tree_model_get_column_type(model, col) == G_TYPE_STRING) {
-			textColumn = col;
-			break;
-		}
-	}
-
-	if (textColumn < 0)
-		return false;
-
-	auto* store = GTK_LIST_STORE(model);
-
-	// Hold a reference of our own: detaching drops the combo's.
-	g_object_ref(model);
-	gtk_combo_box_set_model(GTK_COMBO_BOX(combo), nullptr);
-
-	gtk_list_store_clear(store);
-
-	GtkTreeIter iter;
-	for (const auto& item : items) {
-		gtk_list_store_append(store, &iter);
-		gtk_list_store_set(store, &iter, textColumn, item.utf8_str().data(), -1);
-	}
-
-	gtk_combo_box_set_model(GTK_COMBO_BOX(combo), model);
-	g_object_unref(model);
-
-	choice->InvalidateBestSize();
-	return true;
-}
 
 void BindSearchablePopup(wxChoice* choice) {
 	if (!choice)

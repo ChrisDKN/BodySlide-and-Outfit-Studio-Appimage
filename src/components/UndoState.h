@@ -5,9 +5,10 @@ See the included LICENSE file
 
 #pragma once
 
-#include "../utils/AABBTree.h"
-#include "../files/MaterialFile.h"
-#include "../files/SFLayeredMaterial.h"
+#include "Anim.h"
+#include "utils/AABBTree.h"
+#include "files/MaterialFile.h"
+#include "files/SFLayeredMaterial.h"
 #include "NifFile.hpp"
 
 #include <cstdint>
@@ -18,7 +19,14 @@ See the included LICENSE file
 #include <unordered_set>
 #include <vector>
 
-enum class UndoType { VertexPosition, Mask, Weight, Color, Alpha, Mesh, Mirror, ShapeDelete, NodeTransform };
+enum class UndoType { VertexPosition, Mask, Weight, Color, Alpha, Mesh, Mirror, ShapeDelete, NodeTransform, BoneEdit };
+
+// A custom bone's transform to its parent before and after an edit
+struct UndoStateBoneXform {
+	std::string boneName;
+	nifly::MatTransform startXformToParent;
+	nifly::MatTransform endXformToParent;
+};
 
 struct UndoStateVertexWeight {
 	float startVal, endVal;
@@ -29,6 +37,8 @@ struct UndoStateBoneWeights {
 	std::unordered_map<uint16_t, UndoStateVertexWeight> weights;
 	// Bind for a newly copied bone missing from the skeleton. Keep it with the weights so preview/apply/redo do not depend on a later reference shape.
 	std::optional<nifly::MatTransform> skinToBone;
+	// The edit added the bone to the shape, so undo removes it again when it's left without weights
+	bool addedBone = false;
 };
 
 struct UndoStateVertexBoneWeight {
@@ -98,6 +108,10 @@ struct UndoStateShape {
 	nifly::NiVector<nifly::BSDismemberSkinInstance::PartitionInfo> partitionInfoBefore;
 	nifly::NiVector<nifly::BSDismemberSkinInstance::PartitionInfo> partitionInfoAfter;
 	bool hadVertexColors = false;
+	// The LOD triangle lists of a Starfield shape before the mesh edit, recorded when the edit is first
+	// applied. Undo restores them, since the edit drops the LOD triangles of deleted vertices.
+	bool hasLodsBefore = false;
+	std::vector<std::vector<nifly::Triangle>> lodsBefore;
 	bool hasClothSources = false;
 	std::vector<std::string> clothSourcesBefore, clothSourcesAfter;
 };
@@ -118,6 +132,10 @@ struct UndoStateShapeDelete {
 	std::shared_ptr<const SFLayeredMaterial> sfMaterial;
 	std::vector<std::string> physicsFiles;
 	std::vector<std::string> clothSources;
+	// Skinning as it was in the editor. The backup NIF only has the bones the shape was loaded with.
+	bool hadSkinning = false;
+	std::vector<std::string> bones;
+	AnimSkin skin;
 	// Reference info captured when wasBaseShape, restored on undo
 	std::string refProjectFile;
 	std::string refProjectName;
@@ -150,4 +168,8 @@ struct UndoStateProject {
 	std::string boneName;
 	nifly::MatTransform nodeStartXformToParent;
 	nifly::MatTransform nodeEndXformToParent;
+
+	// Only meaningful for UndoType::BoneEdit: custom bones whose transforms
+	// were changed with their skin binds recalculated, parents first.
+	std::vector<UndoStateBoneXform> boneXforms;
 };

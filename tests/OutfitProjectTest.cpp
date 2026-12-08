@@ -1,8 +1,10 @@
-#include "../src/components/MaskOps.h"
-#include "../src/program/BrushStrokeController.h"
-#include "../src/program/OutfitProject.h"
-#include "../src/program/ProjectOperations.h"
-#include "../src/utils/ConfigurationManager.h"
+#include "components/AddOnSliders.h"
+#include "components/MaskOps.h"
+#include "components/SliderSetIndex.h"
+#include "project/BrushStrokeController.h"
+#include "project/OutfitProject.h"
+#include "project/ProjectOperations.h"
+#include "utils/ConfigurationManager.h"
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -14,8 +16,7 @@
 #include <map>
 #include <memory>
 #include <random>
-
-extern ConfigurationManager Config;
+#include <sstream>
 
 using nifly::NifFile;
 using nifly::NiShape;
@@ -75,6 +76,26 @@ struct TargetGameScope {
 	~TargetGameScope() { Config.SetValue("TargetGame", previous); }
 };
 
+// Points the project path at a folder for the lifetime of a fixture
+struct ProjectPathScope {
+	std::string previousProjectPath;
+	std::string previousAppDir;
+
+	explicit ProjectPathScope(const std::filesystem::path& path) {
+		previousProjectPath = Config["ProjectPath"];
+		previousAppDir = Config["AppDir"];
+		Config.SetValue("ProjectPath", path.u8string());
+		Config.SetValue("AppDir", path.u8string());
+		std::filesystem::create_directories(path / "SliderSets");
+		std::filesystem::create_directories(path / "ShapeData");
+	}
+
+	~ProjectPathScope() {
+		Config.SetValue("ProjectPath", previousProjectPath);
+		Config.SetValue("AppDir", previousAppDir);
+	}
+};
+
 std::string WriteGridNif(const std::filesystem::path& dir, const std::string& fileName, const std::string& shapeName, int n, float z) {
 	std::vector<Vector3> verts;
 	std::vector<Triangle> tris;
@@ -113,18 +134,19 @@ public:
 struct ProjectFixture {
 	TargetGameScope targetGame{SKYRIMSE};
 	TempFolder folder;
+	AnimSkeleton skeleton;
 	MeshHost host;
-	OutfitProject project{&host, false};
+	OutfitProject project{skeleton, &host, false};
 	EditorState editor;
 	ProjectOperations ops{project, editor};
 	NiShape* body = nullptr;
 	NiShape* skirt = nullptr;
 
-	ProjectFixture() {
+	explicit ProjectFixture(float skirtHeight = 0.5f) {
 		host.project = &project;
 
 		REQUIRE(project.LoadReferenceNif(WriteGridNif(folder.path, "Body.nif", "Body", 10, 0.0f), "Body") == 0);
-		REQUIRE(project.ImportNIF(WriteGridNif(folder.path, "Skirt.nif", "Skirt", 6, 0.5f), false) == 0);
+		REQUIRE(project.ImportNIF(WriteGridNif(folder.path, "Skirt.nif", "Skirt", 6, skirtHeight), false) == 0);
 		body = project.GetWorkNif()->FindBlockByName<NiShape>("Body");
 		skirt = project.GetWorkNif()->FindBlockByName<NiShape>("Skirt");
 		REQUIRE(body);
@@ -171,6 +193,31 @@ struct ProjectFixture {
 };
 } // namespace
 
+TEST_CASE("Unchecked sliders don't move the shapes", "[OutfitProject]") {
+	ProjectFixture f;
+	REQUIRE(f.ops.SetSliderValues({{"Grow", 1.0f}}).ok);
+
+	std::vector<Vector3> verts;
+	f.project.GetMorphedVerts(f.body, verts);
+	CHECK(verts[0].z == Catch::Approx(1.0f));
+
+	REQUIRE(f.ops.SetSlidersChecked({{"Grow", false}}).ok);
+	CHECK_FALSE(f.project.SliderShow("Grow"));
+	f.project.GetMorphedVerts(f.body, verts);
+	CHECK(verts[0].z == Catch::Approx(0.0f));
+
+	// An unknown slider fails without changing the others
+	CHECK_FALSE(f.ops.SetSlidersChecked({{"Grow", true}, {"Missing", true}}).ok);
+	CHECK_FALSE(f.project.SliderShow("Grow"));
+
+	// The slider in edit mode stays checked
+	REQUIRE(f.ops.SetSlidersChecked({{"Grow", true}}).ok);
+	f.editor.activeSlider = "Grow";
+	f.editor.bEditSlider = true;
+	CHECK_FALSE(f.ops.SetSlidersChecked({{"Grow", false}}).ok);
+	CHECK(f.project.SliderShow("Grow"));
+}
+
 TEST_CASE("Meshes are built from shapes without GL", "[OutfitProject]") {
 	ProjectFixture f;
 
@@ -178,7 +225,7 @@ TEST_CASE("Meshes are built from shapes without GL", "[OutfitProject]") {
 	REQUIRE(m);
 	CHECK(m->nVerts == 49);
 	CHECK(m->nTris == 72);
-	CHECK_FALSE(m->genBuffers);
+	CHECK_FALSE(m->HasBuffers());
 	CHECK(m->bvh);
 }
 
@@ -226,6 +273,229 @@ TEST_CASE("Bone weights are copied from the reference to unmasked vertices", "[O
 		CHECK(left + right == Catch::Approx(1.0f).margin(1e-3));
 		// The weights follow the reference across the grid, smoothed by the proximity blend
 		CHECK(right == Catch::Approx(verts[i].x / 10.0f).margin(0.15));
+	}
+}
+
+TEST_CASE("Weight copies can keep the weights of bones they don't copy", "[OutfitProject]") {
+	ProjectFixture f;
+
+	// A physics chain bone only the skirt has
+	f.project.AddCustomBoneRef("Chain", "", nifly::MatTransform());
+	f.project.GetWorkAnim()->RemoveShapeBone("Body", "Chain");
+	std::unordered_map<uint16_t, float> chain{{10, 0.4f}, {20, 1.0f}};
+	f.project.GetWorkAnim()->SetWeights("Skirt", "Chain", chain);
+
+	BoneWeightCopyOptions options;
+	options.keepOtherBones = GENERATE(false, true);
+	UndoStateProject usp;
+	std::map<std::string, BoneWeightCopyReport> reports;
+	REQUIRE(f.ops.CopyBoneWeights({f.skirt}, options, usp, &reports).ok);
+
+	if (options.keepOtherBones) {
+		CHECK(reports["Skirt"].keptBones == std::vector<std::string>{"Chain"});
+		CHECK(f.Weight(f.skirt, "Chain", 10) == Catch::Approx(0.4f));
+		CHECK(f.Weight(f.skirt, "Chain", 20) == Catch::Approx(1.0f));
+		// The copied bones share what's left
+		CHECK(f.Weight(f.skirt, "BoneLeft", 10) + f.Weight(f.skirt, "BoneRight", 10) == Catch::Approx(0.6f).margin(1e-3));
+		CHECK(f.Weight(f.skirt, "BoneLeft", 20) + f.Weight(f.skirt, "BoneRight", 20) == Catch::Approx(0.0f).margin(1e-3));
+	}
+	else {
+		// Like the window: the copied bones take the vertices over
+		CHECK(reports["Skirt"].keptBones.empty());
+		CHECK(f.Weight(f.skirt, "Chain", 10) == 0.0f);
+		CHECK(f.Weight(f.skirt, "Chain", 20) == 0.0f);
+		CHECK(f.Weight(f.skirt, "BoneLeft", 20) + f.Weight(f.skirt, "BoneRight", 20) == Catch::Approx(1.0f).margin(1e-3));
+	}
+}
+
+TEST_CASE("Weight copies don't keep reference bones they leave out", "[OutfitProject]") {
+	ProjectFixture f;
+
+	// The skirt is all on BoneRight, which the copy leaves out like an excluded bone
+	std::unordered_map<uint16_t, float> right;
+	for (uint16_t i = 0; i < f.skirt->GetNumVertices(); i++)
+		right[i] = 1.0f;
+	f.project.GetWorkAnim()->SetWeights("Skirt", "BoneRight", right);
+
+	BoneWeightCopyOptions options;
+	options.keepOtherBones = true;
+	options.selectedBones = {"BoneLeft"};
+	UndoStateProject usp;
+	std::map<std::string, BoneWeightCopyReport> reports;
+	REQUIRE(f.ops.CopyBoneWeights({f.skirt}, options, usp, &reports).ok);
+
+	CHECK(reports["Skirt"].keptBones.empty());
+	// The left edge of the skirt is all BoneLeft on the body, so BoneRight gives way there
+	CHECK(f.Weight(f.skirt, "BoneLeft", 0) > 0.9f);
+	CHECK(f.Weight(f.skirt, "BoneRight", 0) < 0.1f);
+}
+
+TEST_CASE("Undoing a shape delete brings back the weights edited since loading", "[OutfitProject]") {
+	ProjectFixture f;
+
+	// The skirt's bones were added in the editor, the NIF still has none
+	f.project.GetWorkAnim()->RemoveShapeBone("Skirt", "BoneLeft");
+	std::unordered_map<uint16_t, float> right{{0, 1.0f}, {5, 0.5f}};
+	f.project.GetWorkAnim()->SetWeights("Skirt", "BoneRight", right);
+	const auto bones = f.project.GetWorkAnim()->shapeBones["Skirt"];
+	REQUIRE(bones == std::vector<std::string>{"BoneRight"});
+
+	auto& skeleton = f.skeleton;
+	const int rightRefs = skeleton.GetBoneRefCount("BoneRight");
+	const int leftRefs = skeleton.GetBoneRefCount("BoneLeft");
+
+	UndoStateShapeDelete state;
+	f.project.CaptureShapeDeleteState(f.skirt, state);
+	f.project.DeleteShape(f.skirt);
+	REQUIRE(f.project.GetWorkAnim()->shapeBones.count("Skirt") == 0);
+
+	// Redo deletes it again and the next undo restores it from the same state
+	for (int pass = 0; pass < 2; pass++) {
+		NiShape* restored = f.project.RestoreDeletedShape(state);
+		REQUIRE(restored);
+		CHECK(f.project.GetWorkAnim()->shapeBones["Skirt"] == bones);
+		CHECK(f.Weight(restored, "BoneRight", 0) == 1.0f);
+		CHECK(f.Weight(restored, "BoneRight", 5) == 0.5f);
+		CHECK(f.project.GetWorkAnim()->GetShapeBoneIndex("Skirt", "BoneRight") == 0);
+		CHECK(skeleton.GetBoneRefCount("BoneRight") == rightRefs);
+		CHECK(skeleton.GetBoneRefCount("BoneLeft") == leftRefs);
+
+		if (pass == 0)
+			f.project.DeleteShape(restored);
+	}
+}
+
+TEST_CASE("Separated and restored shapes export the weights edited since loading", "[OutfitProject]") {
+	auto game = GENERATE(SKYRIM, SKYRIMSE, FO4);
+	CAPTURE(static_cast<int>(game));
+	nifly::NiVersion version = game == SKYRIM ? nifly::NiVersion::getSK() : game == SKYRIMSE ? nifly::NiVersion::getSSE() : nifly::NiVersion::getFO4();
+
+	TargetGameScope targetGame{game};
+	TempFolder folder;
+	AnimSkeleton skeleton;
+	MeshHost host;
+	OutfitProject project{skeleton, &host, false};
+	host.project = &project;
+
+	// An armor with the pauldron bone that its separated pauldrons still use
+	{
+		const std::vector<std::string> bones{"Pauldron", "Pelvis", "Thigh"};
+		NifFile nif;
+		nif.Create(version);
+		const std::vector<Vector3> verts{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+		const std::vector<Triangle> tris{{0, 1, 2}};
+		std::vector<int> ids;
+		for (auto& bn : bones)
+			ids.push_back(static_cast<int>(nif.GetBlockID(nif.AddNode(bn, nifly::MatTransform()))));
+		auto armor = nif.CreateShapeFromData("Armor", &verts, &tris, nullptr);
+		nif.CreateSkinning(armor);
+		nif.SetShapeBoneIDList(armor, ids);
+		auto pauldrons = nif.CreateShapeFromData("Pauldrons", &verts, &tris, nullptr);
+		nif.CreateSkinning(pauldrons);
+		std::vector<int> pauldronIds{ids[0]};
+		nif.SetShapeBoneIDList(pauldrons, pauldronIds);
+		REQUIRE(nif.Save(folder.path / "Armor.nif") == 0);
+	}
+	REQUIRE(project.ImportNIF((folder.path / "Armor.nif").string(), false) == 0);
+
+	auto* anim = project.GetWorkAnim();
+	std::unordered_map<uint16_t, float> none;
+	std::unordered_map<uint16_t, float> all{{0, 1.0f}, {1, 1.0f}, {2, 1.0f}};
+	std::unordered_map<uint16_t, float> pelvis{{0, 1.0f}, {2, 0.5f}};
+	std::unordered_map<uint16_t, float> thigh{{1, 1.0f}, {2, 0.5f}};
+	anim->SetWeights("Pauldrons", "Pauldron", all);
+	anim->SetWeights("Armor", "Pauldron", none);
+	anim->SetWeights("Armor", "Pelvis", pelvis);
+	anim->SetWeights("Armor", "Thigh", thigh);
+	// Deleting vertices or saving drops the bone the armor no longer uses
+	anim->CleanupBones();
+	REQUIRE(anim->shapeBones["Armor"] == std::vector<std::string>{"Pelvis", "Thigh"});
+
+	// Separate the cuirass, delete it and undo that
+	NiShape* cuirass = project.DuplicateShape(project.GetWorkNif()->FindBlockByName<NiShape>("Armor"), "Cuirass");
+	REQUIRE(cuirass);
+	UndoStateShapeDelete state;
+	project.CaptureShapeDeleteState(cuirass, state);
+	project.DeleteShape(cuirass);
+	REQUIRE(project.RestoreDeletedShape(state));
+
+	const auto exportPath = (folder.path / "Export.nif").string();
+	REQUIRE(project.ExportNIF(exportPath, {}, true) == 0);
+	NifFile exported;
+	REQUIRE(exported.Load(exportPath) == 0);
+
+	auto weightsOf = [&](NiShape* shape, const std::vector<std::string>& bones, const std::string& bone) {
+		std::unordered_map<uint16_t, float> weights;
+		auto it = std::find(bones.begin(), bones.end(), bone);
+		if (it != bones.end())
+			exported.GetShapeBoneWeights(shape, static_cast<int>(it - bones.begin()), weights);
+		for (auto& w : weights)
+			w.second = std::round(w.second * 100.0f) / 100.0f;
+		return weights;
+	};
+	for (const std::string shapeName : {"Cuirass", "Armor"}) {
+		CAPTURE(shapeName);
+		auto shape = exported.FindBlockByName<NiShape>(shapeName);
+		REQUIRE(shape);
+		std::vector<std::string> bones;
+		exported.GetShapeBoneList(shape, bones);
+		CHECK(bones == std::vector<std::string>{"Pelvis", "Thigh"});
+		CHECK(weightsOf(shape, bones, "Pelvis") == pelvis);
+		CHECK(weightsOf(shape, bones, "Thigh") == thigh);
+	}
+	auto pauldrons = exported.FindBlockByName<NiShape>("Pauldrons");
+	REQUIRE(pauldrons);
+	std::vector<std::string> pauldronBones;
+	exported.GetShapeBoneList(pauldrons, pauldronBones);
+	CHECK(pauldronBones == std::vector<std::string>{"Pauldron"});
+	CHECK(weightsOf(pauldrons, pauldronBones, "Pauldron") == all);
+}
+
+TEST_CASE("Weight copies only add the bones they may", "[OutfitProject]") {
+	ProjectFixture f;
+	f.project.GetWorkAnim()->RemoveShapeBone("Skirt", "BoneRight");
+
+	BoneWeightCopyOptions options;
+	options.mayAddBone = [](const std::string& shapeName, const std::string& bone) { return !(shapeName == "Skirt" && bone == "BoneRight"); };
+	UndoStateProject usp;
+	std::map<std::string, BoneWeightCopyReport> reports;
+	REQUIRE(f.ops.CopyBoneWeights({f.skirt}, options, usp, &reports).ok);
+
+	CHECK(reports["Skirt"].notAdded == std::vector<std::string>{"BoneRight"});
+	const auto& bones = f.project.GetWorkAnim()->shapeBones["Skirt"];
+	CHECK(std::find(bones.begin(), bones.end(), "BoneRight") == bones.end());
+	CHECK(f.Weight(f.skirt, "BoneLeft", 0) > 0.9f);
+}
+
+TEST_CASE("Weight copies can keep parts on one bone rigid", "[OutfitProject]") {
+	ProjectFixture f;
+
+	// The whole skirt is one part, on BoneLeft
+	std::unordered_map<uint16_t, float> left;
+	for (uint16_t i = 0; i < f.skirt->GetNumVertices(); i++)
+		left[i] = 1.0f;
+	const bool rigid = GENERATE(true, false);
+	if (!rigid)
+		left[24] = 0.9f;
+	f.project.GetWorkAnim()->SetWeights("Skirt", "BoneLeft", left);
+
+	BoneWeightCopyOptions options;
+	options.keepRigidParts = true;
+	UndoStateProject usp;
+	std::map<std::string, BoneWeightCopyReport> reports;
+	REQUIRE(f.ops.CopyBoneWeights({f.skirt}, options, usp, &reports).ok);
+
+	// The last skirt vertex sits at the right edge, where the body is all BoneRight
+	const uint16_t corner = static_cast<uint16_t>(f.skirt->GetNumVertices() - 1);
+	if (rigid) {
+		REQUIRE(reports["Skirt"].rigidParts.size() == 1);
+		CHECK(reports["Skirt"].rigidParts[0].first == f.skirt->GetNumVertices());
+		CHECK(reports["Skirt"].rigidParts[0].second == "BoneLeft");
+		CHECK(f.Weight(f.skirt, "BoneLeft", corner) == 1.0f);
+	}
+	else {
+		CHECK(reports["Skirt"].rigidParts.empty());
+		CHECK(f.Weight(f.skirt, "BoneRight", corner) > 0.5f);
 	}
 }
 
@@ -305,4 +575,1521 @@ TEST_CASE("Brush strokes run on meshes without input events", "[OutfitProject]")
 		CHECK(verts[center].z == Catch::Approx(0.5f));
 	else
 		CHECK(std::fabs(verts[center].z - 0.5f) > 0.01f);
+}
+
+TEST_CASE("Smoothing a mask turns its border into a gradient", "[OutfitProject]") {
+	ProjectFixture f;
+	Mesh* m = f.host.GetShapeMesh("Skirt");
+	REQUIRE(m);
+
+	// Columns 0 to 2 of the 7 x 7 skirt grid are masked
+	std::vector<float> mask(m->nVerts, 0.0f);
+	for (int y = 0; y <= 6; y++)
+		for (int x = 0; x <= 2; x++)
+			mask[y * 7 + x] = 1.0f;
+	REQUIRE(MaskOps::SetMask(*m, mask));
+
+	MaskOps::ApplyChanges(*m, MaskOps::SmoothChanges(*m, 0.5f));
+
+	const int row = 3 * 7;
+	CHECK(m->mask[row + 0] == Catch::Approx(1.0f));
+	CHECK(m->mask[row + 2] < 1.0f);
+	CHECK(m->mask[row + 2] > 0.5f);
+	CHECK(m->mask[row + 3] > 0.0f);
+	CHECK(m->mask[row + 3] < 0.5f);
+	CHECK(m->mask[row + 6] == Catch::Approx(0.0f));
+}
+
+TEST_CASE("Accumulated mask smoothing goes further than one stroke's target", "[OutfitProject]") {
+	// Smooths a hard mask border on columns 2 and 3 of the 7 x 7 skirt grid, with dabs going back and forth across it
+	auto smoothBorder = [](ProjectFixture& f, bool accumulate) -> std::vector<float> {
+		Mesh* m = f.host.GetShapeMesh("Skirt");
+		REQUIRE(m);
+
+		std::vector<float> mask(m->nVerts, 0.0f);
+		for (int y = 0; y <= 6; y++)
+			for (int x = 0; x <= 2; x++)
+				mask[y * 7 + x] = 1.0f;
+		REQUIRE(MaskOps::SetMask(*m, mask));
+
+		TB_SmoothMask brush;
+		brush.bAccumulate = accumulate;
+		brush.setRadius(0.25f);
+		brush.setStrength(0.5f);
+
+		const int row = 3 * 7;
+		BrushStrokeController controller(f.project, f.editor);
+		controller.Begin({m}, &brush, BrushStrokeController::PickAtVertex(m, row + 2));
+		for (int p = 0; p < 20; p++) {
+			controller.Update(BrushStrokeController::PickAtVertex(m, row + 3));
+			controller.Update(BrushStrokeController::PickAtVertex(m, row + 2));
+		}
+		f.ApplyRefresh(controller.End());
+		return std::vector<float>(m->mask.get(), m->mask.get() + m->nVerts);
+	};
+
+	ProjectFixture onceFixture;
+	std::vector<float> once = smoothBorder(onceFixture, false);
+	ProjectFixture accumulatedFixture;
+	std::vector<float> accumulated = smoothBorder(accumulatedFixture, true);
+
+	// Without accumulating, the border only gets as smooth as the mask at the start of the stroke allows.
+	// Accumulating keeps spreading it into the columns next to it.
+	const int row = 3 * 7;
+	CHECK(accumulated[row + 4] > once[row + 4] + 0.02f);
+	CHECK(accumulated[row + 1] < once[row + 1] - 0.02f);
+}
+
+namespace {
+// The body grid with a hard edge: BoneLeft has columns 0 to 4, BoneRight columns 5 to 10. BoneFar shares
+// the far corner with BoneRight, so it has weights but none near the edge.
+struct WeightEdgeFixture : ProjectFixture {
+	static constexpr int row = 5 * 11;
+
+	WeightEdgeFixture() {
+		project.AddCustomBoneRef("BoneFar", "", nifly::MatTransform());
+
+		std::unordered_map<uint16_t, float> left, right, farWeights;
+		for (uint16_t i = 0; i < 121; i++) {
+			if (i % 11 <= 4)
+				left[i] = 1.0f;
+			else
+				right[i] = 1.0f;
+		}
+		right[120] = 0.5f;
+		farWeights[120] = 0.5f;
+
+		auto anim = project.GetWorkAnim();
+		anim->SetWeights("Body", "BoneLeft", left);
+		anim->SetWeights("Body", "BoneRight", right);
+		anim->SetWeights("Body", "BoneFar", farWeights);
+		editor.activeBone = "BoneLeft";
+	}
+
+	// Smooths BoneLeft with dabs going back and forth across the edge in the middle row
+	void SmoothEdge(int passes, bool normalize, bool accumulate) {
+		Mesh* m = host.GetShapeMesh("Body");
+		REQUIRE(m);
+
+		TB_SmoothWeight brush;
+		ops.GetWeightBrushBones("").ApplyTo(brush, project.GetWorkAnim());
+		brush.bNormalizeWeights = normalize;
+		brush.bAccumulate = accumulate;
+		brush.setRadius(0.25f);
+		brush.setStrength(0.225f);
+
+		BrushStrokeController controller(project, editor);
+		controller.PrepareWeightStroke({body});
+		controller.Begin({m}, &brush, BrushStrokeController::PickAtVertex(m, row + 4));
+		for (int p = 0; p < passes; p++) {
+			controller.Update(BrushStrokeController::PickAtVertex(m, row + 5));
+			controller.Update(BrushStrokeController::PickAtVertex(m, row + 4));
+		}
+		ApplyRefresh(controller.End());
+	}
+
+	float Total(uint16_t vertex) { return Weight(body, "BoneLeft", vertex) + Weight(body, "BoneRight", vertex) + Weight(body, "BoneFar", vertex); }
+};
+} // namespace
+
+TEST_CASE("Smoothing a normalized bone smooths the bones that take its weight", "[OutfitProject]") {
+	WeightEdgeFixture f;
+	f.SmoothEdge(10, true, false);
+
+	// The edge got softer on both sides
+	CHECK(f.Weight(f.body, "BoneLeft", WeightEdgeFixture::row + 4) < 0.95f);
+	CHECK(f.Weight(f.body, "BoneLeft", WeightEdgeFixture::row + 5) > 0.05f);
+
+	for (uint16_t i = 0; i < 121; i++) {
+		INFO("Vertex " << i);
+		// BoneRight takes what BoneLeft gives up, so the weights stay normalized
+		CHECK(f.Total(i) == Catch::Approx(1.0f).margin(1e-3));
+		// BoneFar has no weight near the edge, so it doesn't get any
+		if (i != 120)
+			CHECK(f.Weight(f.body, "BoneFar", i) == 0.0f);
+	}
+	CHECK(f.Weight(f.body, "BoneFar", 120) == Catch::Approx(0.5f));
+}
+
+TEST_CASE("Accumulated weight smoothing goes further than one stroke's target", "[OutfitProject]") {
+	WeightEdgeFixture once;
+	once.SmoothEdge(20, true, false);
+
+	WeightEdgeFixture accumulated;
+	accumulated.SmoothEdge(20, true, true);
+
+	// Without accumulating, the edge only gets as smooth as the weights at the start of the stroke allow.
+	// Accumulating keeps spreading it into the columns next to it.
+	const uint16_t nextColumn = WeightEdgeFixture::row + 3;
+	CHECK(accumulated.Weight(accumulated.body, "BoneLeft", nextColumn) < once.Weight(once.body, "BoneLeft", nextColumn) - 0.02f);
+	CHECK(accumulated.Total(nextColumn) == Catch::Approx(1.0f).margin(1e-3));
+}
+
+TEST_CASE("Painting a normalized bone on vertices without weights gives them all of it", "[OutfitProject]") {
+	ProjectFixture f;
+	Mesh* m = f.host.GetShapeMesh("Skirt");
+	REQUIRE(m);
+	f.editor.activeBone = "BoneLeft";
+
+	const bool normalize = GENERATE(false, true);
+	TB_Weight brush;
+	f.ops.GetWeightBrushBones("").ApplyTo(brush, f.project.GetWorkAnim());
+	brush.bNormalizeWeights = normalize;
+	brush.setRadius(0.3f);
+
+	// One dab in the middle of the skirt, which has no weights yet
+	const int center = 24;
+	BrushStrokeController controller(f.project, f.editor);
+	controller.PrepareWeightStroke({f.skirt});
+	controller.Begin({m}, &brush, BrushStrokeController::PickAtVertex(m, center));
+	f.ApplyRefresh(controller.End());
+
+	float painted = f.Weight(f.skirt, "BoneLeft", center);
+	if (normalize) {
+		// The bone is the only one with weight there, so it has all of it
+		CHECK(painted == Catch::Approx(1.0f));
+		CHECK(f.Weight(f.skirt, "BoneLeft", center + 1) == Catch::Approx(1.0f));
+	}
+	else {
+		CHECK(painted > 0.0f);
+		CHECK(painted < 0.1f);
+	}
+	CHECK(f.Weight(f.skirt, "BoneLeft", 0) == 0.0f);
+	CHECK(f.Weight(f.skirt, "BoneRight", center) == 0.0f);
+}
+
+TEST_CASE("Erasing weight only normalizes when the stroke ends", "[OutfitProject]") {
+	ProjectFixture f;
+	Mesh* m = f.host.GetShapeMesh("Body");
+	REQUIRE(m);
+	f.editor.activeBone = "BoneLeft";
+
+	const bool normalize = GENERATE(false, true);
+	TB_Unweight brush;
+	f.ops.GetWeightBrushBones("").ApplyTo(brush, f.project.GetWorkAnim());
+	brush.bNormalizeWeights = normalize;
+	brush.setRadius(0.25f);
+	brush.setStrength(-0.1f);
+
+	// The middle of the body grid has half of each bone
+	const uint16_t center = 5 * 11 + 5;
+	BrushStrokeController controller(f.project, f.editor);
+	controller.PrepareWeightStroke({f.body});
+	controller.Begin({m}, &brush, BrushStrokeController::PickAtVertex(m, center));
+	controller.Update(BrushStrokeController::PickAtVertex(m, center + 1));
+	controller.Update(BrushStrokeController::PickAtVertex(m, center));
+
+	// While erasing, the other bone doesn't take up the weight
+	const float erased = f.Weight(f.body, "BoneLeft", center);
+	CHECK(erased < 0.45f);
+	CHECK(f.Weight(f.body, "BoneRight", center) == Catch::Approx(0.5f));
+
+	f.ApplyRefresh(controller.End());
+
+	CHECK(f.Weight(f.body, "BoneLeft", center) == Catch::Approx(erased));
+	if (normalize)
+		CHECK(f.Weight(f.body, "BoneRight", center) == Catch::Approx(1.0f - erased));
+	else
+		CHECK(f.Weight(f.body, "BoneRight", center) == Catch::Approx(0.5f));
+}
+
+TEST_CASE("Normalizing weights keeps the largest ones up to the bones per vertex and makes them add up to 1", "[OutfitProject]") {
+	ProjectFixture f;
+	Mesh* m = f.host.GetShapeMesh("Skirt");
+	REQUIRE(m);
+
+	// Vertex 0 has five bones adding up to 1.1, vertex 1 one bone at 0.5, vertex 2 the same but masked
+	const std::vector<std::string> bones = {"Bone1", "Bone2", "Bone3", "Bone4", "Bone5"};
+	const std::vector<float> weights = {0.4f, 0.3f, 0.2f, 0.12f, 0.08f};
+	auto anim = f.project.GetWorkAnim();
+	for (size_t b = 0; b < bones.size(); b++) {
+		f.project.AddCustomBoneRef(bones[b], "", nifly::MatTransform());
+		std::unordered_map<uint16_t, float> w{{0, weights[b]}};
+		if (b == 0) {
+			w[1] = 0.5f;
+			w[2] = 0.5f;
+		}
+		anim->SetWeights("Skirt", bones[b], w);
+	}
+
+	std::vector<float> mask(m->nVerts, 0.0f);
+	mask[2] = 1.0f;
+	REQUIRE(MaskOps::SetMask(*m, mask));
+
+	UndoStateProject usp;
+	size_t changed = 0;
+	REQUIRE(f.ops.NormalizeWeights({f.skirt}, usp, &changed).ok);
+	CHECK(changed == 2);
+
+	// Skyrim keeps 4 bones per vertex: the smallest weight goes, the rest are scaled from 1.02 to 1
+	CHECK(f.Weight(f.skirt, "Bone5", 0) == 0.0f);
+	float total = 0.0f;
+	for (size_t b = 0; b < 4; b++) {
+		CHECK(f.Weight(f.skirt, bones[b], 0) == Catch::Approx(weights[b] / 1.02f));
+		total += f.Weight(f.skirt, bones[b], 0);
+	}
+	CHECK(total == Catch::Approx(1.0f));
+	CHECK(f.Weight(f.skirt, "Bone1", 1) == Catch::Approx(1.0f));
+	CHECK(f.Weight(f.skirt, "Bone1", 2) == Catch::Approx(0.5f));
+
+	// It's one undo step
+	f.ops.ApplyShapeEdits(usp, true);
+	CHECK(f.Weight(f.skirt, "Bone5", 0) == Catch::Approx(0.08f));
+	CHECK(f.Weight(f.skirt, "Bone1", 0) == Catch::Approx(0.4f));
+	CHECK(f.Weight(f.skirt, "Bone1", 1) == Catch::Approx(0.5f));
+}
+
+TEST_CASE("Fixing clipping leaves masked vertices alone", "[OutfitProject]") {
+	// The skirt lies below the body grid, so it clips everywhere
+	ProjectFixture f(-0.3f);
+	Mesh* m = f.host.GetShapeMesh("Skirt");
+	REQUIRE(m);
+
+	std::vector<Vector3> before;
+	f.project.GetWorkNif()->GetVertsForShape(f.skirt, before);
+
+	// Columns 0 to 2 masked, column 3 half masked
+	std::vector<float> mask(m->nVerts, 0.0f);
+	for (int y = 0; y <= 6; y++) {
+		for (int x = 0; x <= 2; x++)
+			mask[y * 7 + x] = 1.0f;
+		mask[y * 7 + 3] = 0.5f;
+	}
+	REQUIRE(MaskOps::SetMask(*m, mask));
+
+	REQUIRE(f.ops.FixClipping({f.skirt}, ClippingFixMode::Shapes, 1.0f).ok);
+
+	std::vector<Vector3> after;
+	f.project.GetWorkNif()->GetVertsForShape(f.skirt, after);
+
+	// Out of the body is along its normal, whichever way the grid faces
+	const int row = 3 * 7;
+	const float fullMove = std::abs(after[row + 5].z - before[row + 5].z);
+	REQUIRE(fullMove > 0.01f);
+	CHECK(after[row + 1].z == Catch::Approx(before[row + 1].z));
+	CHECK(std::abs(after[row + 3].z - before[row + 3].z) == Catch::Approx(fullMove * 0.5f).margin(fullMove * 0.25f));
+}
+
+TEST_CASE("Rigidifying a slider keeps the unmasked part from bending, and can be undone", "[OutfitProject]") {
+	ProjectFixture f;
+	REQUIRE(f.ops.ConformSliders({f.skirt}, ConformOptions()).ok);
+
+	// A bump in the middle of the skirt's morph
+	REQUIRE(f.ops.SetSliderDeltas(f.skirt, "Grow", {{24, Vector3(0.0f, 0.0f, 2.0f)}}, false).ok);
+
+	std::vector<Vector3> before;
+	REQUIRE(f.ops.GetSliderDeltas(f.skirt, "Grow", before).ok);
+
+	// The first row is masked and keeps its deltas
+	Mesh* m = f.host.GetShapeMesh("Skirt");
+	REQUIRE(m);
+	std::vector<float> mask(m->nVerts, 0.0f);
+	for (int i = 0; i <= 6; i++)
+		mask[i] = 1.0f;
+	REQUIRE(MaskOps::SetMask(*m, mask));
+
+	UndoStateProject usp;
+	size_t parts = 0;
+	OpResult result = f.ops.RigidifySlider({f.skirt}, "Grow", RigidifyOptions(), usp, &parts);
+	REQUIRE(result.ok);
+	CHECK(parts == 1);
+	CHECK(usp.sliderName == "Grow");
+	REQUIRE(usp.usss.size() == 1);
+
+	std::vector<Vector3> after;
+	REQUIRE(f.ops.GetSliderDeltas(f.skirt, "Grow", after).ok);
+	for (int i = 0; i <= 6; i++)
+		CHECK(after[i].z == Catch::Approx(before[i].z));
+
+	// The rest moves as a whole: the bump is gone, the plate tilts at most a little
+	CHECK(after[24].z < 1.5f);
+	for (size_t i = 7; i < after.size(); i++)
+		CHECK(after[i].z == Catch::Approx(after[24].z).margin(0.1));
+
+	// Undo puts the bump back
+	f.ApplyRefresh(f.ops.ApplyShapeEdits(usp, true));
+	std::vector<Vector3> undone;
+	REQUIRE(f.ops.GetSliderDeltas(f.skirt, "Grow", undone).ok);
+	for (size_t i = 0; i < undone.size(); i++)
+		CHECK(undone[i].z == Catch::Approx(before[i].z).margin(1e-4));
+}
+
+TEST_CASE("Adaptive refining splits only the chosen edges and keeps the mesh closed", "[OutfitProject]") {
+	ProjectFixture f;
+	REQUIRE(f.ops.ConformSliders({f.skirt}, ConformOptions()).ok);
+
+	// The skirt's edges are 1.67 long, its diagonals 2.36
+	AdaptiveRefineOptions options;
+	options.select.maxEdgeLength = 2.0f;
+
+	// With columns 0 to 2 masked, only the diagonals of the last three columns of cells have both ends free
+	const bool masked = GENERATE(false, true);
+	if (masked) {
+		Mesh* m = f.host.GetShapeMesh("Skirt");
+		REQUIRE(m);
+		std::vector<float> mask(m->nVerts, 0.0f);
+		for (int y = 0; y <= 6; y++)
+			for (int x = 0; x <= 2; x++)
+				mask[y * 7 + x] = 1.0f;
+		REQUIRE(MaskOps::SetMask(*m, mask));
+	}
+	const size_t expected = masked ? 18 : 36;
+
+	UndoStateProject usp;
+	std::vector<AdaptiveRefineShape> found;
+	OpResult result = f.ops.PrepareAdaptiveRefine({f.skirt}, options, usp, &found);
+	REQUIRE(result.ok);
+	REQUIRE(found.size() == 1);
+	CHECK(found[0].selection.edges.size() == expected);
+	CHECK(found[0].edges.size() == expected);
+	CHECK(found[0].newVertices == expected);
+	CHECK(found[0].newTriangles == expected * 2);
+	CHECK(usp.undoType == UndoType::Mesh);
+	REQUIRE(usp.usss.size() == 1);
+
+	// Nothing changes until the state is applied
+	CHECK(f.skirt->GetNumVertices() == 49);
+
+	std::vector<float> noMask;
+	f.project.ApplyShapeMeshUndo(f.skirt, noMask, usp.usss[0], false);
+	f.ApplyRefresh(result.refresh);
+	CHECK(f.skirt->GetNumVertices() == 49 + expected);
+	CHECK(f.skirt->GetNumTriangles() == 72 + expected * 2);
+
+	// Every inner edge still has a triangle on each side: no cracks where an edge was split on one side only
+	std::vector<Triangle> tris;
+	f.skirt->GetTriangles(tris);
+	std::map<std::pair<uint16_t, uint16_t>, int> uses;
+	for (auto& t : tris)
+		for (int i = 0; i < 3; i++) {
+			auto e = t.GetEdge(i);
+			uses[{std::min(e.p1, e.p2), std::max(e.p1, e.p2)}]++;
+		}
+	size_t boundary = 0;
+	for (auto& u : uses) {
+		CHECK(u.second <= 2);
+		boundary += u.second == 1 ? 1 : 0;
+	}
+	CHECK(boundary == 24);
+
+	// The new vertices are on the flat skirt and follow its morph
+	std::vector<Vector3> verts, deltas;
+	f.project.GetWorkNif()->GetVertsForShape(f.skirt, verts);
+	REQUIRE(f.ops.GetSliderDeltas(f.skirt, "Grow", deltas).ok);
+	REQUIRE(deltas.size() == verts.size());
+	for (size_t v = 49; v < verts.size(); v++) {
+		CHECK(verts[v].z == Catch::Approx(0.5f).margin(1e-4));
+		CHECK(deltas[v].z == Catch::Approx(1.0f).margin(1e-3));
+	}
+
+	// Undoing takes them out again
+	f.project.ApplyShapeMeshUndo(f.skirt, noMask, usp.usss[0], true);
+	CHECK(f.skirt->GetNumVertices() == 49);
+	CHECK(f.skirt->GetNumTriangles() == 72);
+}
+
+TEST_CASE("Mesh edits keep the LOD triangles of a Starfield shape on its vertices", "[OutfitProject]") {
+	TargetGameScope targetGame{SF};
+	TempFolder folder;
+	AnimSkeleton skeleton;
+	MeshHost host;
+	OutfitProject project{skeleton, &host, false};
+	host.project = &project;
+
+	// 5 x 5 grid, LOD 0 with every other triangle, LOD 1 with the first and last one
+	std::vector<Vector3> gridVerts;
+	std::vector<Triangle> gridTris;
+	std::vector<Vector2> gridUvs;
+	MakeGrid(4, 10.0f, 0.0f, gridVerts, gridTris, gridUvs);
+	std::vector<std::vector<Triangle>> originalLods(2);
+	for (size_t t = 0; t < gridTris.size(); t += 2)
+		originalLods[0].push_back(gridTris[t]);
+	originalLods[1] = {gridTris.front(), gridTris.back()};
+	{
+		NifFile nif;
+		nif.Create(nifly::NiVersion::getSF());
+		auto block = std::make_unique<nifly::BSGeometry>();
+		block->name.get() = "Grid";
+		block->SetInternalGeomData(true);
+		auto meshSlot = block->AddMesh();
+		meshSlot->flags = 64;
+		auto& mesh = meshSlot->meshData;
+		mesh.version = 2;
+		mesh.scale = 1.0f;
+		mesh.nVertices = static_cast<uint32_t>(gridVerts.size());
+		mesh.Create(nif.GetHeader().GetVersion(), &gridVerts, nullptr, &gridUvs, nullptr);
+		mesh.tris = gridTris;
+		mesh.normals.assign(gridVerts.size(), Vector3(0, 0, 1));
+		mesh.lods = originalLods;
+		nif.GetRootNode()->childRefs.AddBlockRef(nif.GetHeader().AddBlock(std::move(block)));
+		REQUIRE(nif.Save(folder.path / "Grid.nif") == 0);
+	}
+	REQUIRE(project.ImportNIF((folder.path / "Grid.nif").string(), false) == 0);
+	auto shape = project.GetWorkNif()->FindBlockByName<nifly::BSGeometry>("Grid");
+	REQUIRE(shape);
+	auto meshData = dynamic_cast<nifly::BSGeometryMeshData*>(shape->GetGeomData());
+	REQUIRE(meshData);
+	REQUIRE(meshData->lods == originalLods);
+
+	std::vector<float> noMask;
+
+	SECTION("Deleting vertices drops their LOD triangles and renumbers the rest, undo brings them back") {
+		// Vertex 0 is only in the first triangle, which is in both LODs
+		UndoStateShape uss;
+		uss.shapeName = "Grid";
+		REQUIRE_FALSE(project.PrepareDeleteVerts(shape, {{0, 1.0f}}, uss));
+		REQUIRE(uss.delVerts.size() == 1);
+
+		auto shiftedDown = [](std::vector<Triangle> lod) {
+			lod.erase(lod.begin());
+			for (auto& t : lod) {
+				t.p1--;
+				t.p2--;
+				t.p3--;
+			}
+			return lod;
+		};
+		const std::vector<std::vector<Triangle>> expected{shiftedDown(originalLods[0]), shiftedDown(originalLods[1])};
+
+		project.ApplyShapeMeshUndo(shape, noMask, uss, false);
+		CHECK(shape->GetNumVertices() == 24);
+		CHECK(meshData->lods == expected);
+
+		project.ApplyShapeMeshUndo(shape, noMask, uss, true);
+		CHECK(shape->GetNumVertices() == 25);
+		CHECK(meshData->lods == originalLods);
+
+		// Redo
+		project.ApplyShapeMeshUndo(shape, noMask, uss, false);
+		CHECK(meshData->lods == expected);
+
+		// The saved LODs are the edited ones
+		std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+		REQUIRE(project.GetWorkNif()->Save(stream) == 0);
+		NifFile reloaded;
+		REQUIRE(reloaded.Load(stream) == 0);
+		auto reloadedShape = reloaded.FindBlockByName<nifly::BSGeometry>("Grid");
+		REQUIRE(reloadedShape);
+		auto reloadedData = dynamic_cast<nifly::BSGeometryMeshData*>(reloadedShape->GetGeomData());
+		REQUIRE(reloadedData);
+		CHECK(reloadedData->nVertices == 24);
+		CHECK(reloadedData->lods == expected);
+	}
+
+	SECTION("Inserting vertices renumbers the LOD triangles") {
+		UndoStateShape uss;
+		uss.shapeName = "Grid";
+		UndoStateVertex added;
+		added.index = 0;
+		added.pos = Vector3(-1.0f, 0.0f, 0.0f);
+		uss.addVerts.push_back(added);
+
+		project.ApplyShapeMeshUndo(shape, noMask, uss, false);
+		CHECK(shape->GetNumVertices() == 26);
+		REQUIRE(meshData->lods.size() == 2);
+		REQUIRE(meshData->lods[0].size() == originalLods[0].size());
+		for (size_t t = 0; t < originalLods[0].size(); t++) {
+			CHECK(meshData->lods[0][t].p1 == originalLods[0][t].p1 + 1);
+			CHECK(meshData->lods[0][t].p2 == originalLods[0][t].p2 + 1);
+			CHECK(meshData->lods[0][t].p3 == originalLods[0][t].p3 + 1);
+		}
+
+		project.ApplyShapeMeshUndo(shape, noMask, uss, true);
+		CHECK(shape->GetNumVertices() == 25);
+		CHECK(meshData->lods == originalLods);
+	}
+}
+
+namespace {
+// The fixture's project, saved as set "A" into a project folder of its own
+struct SavedProjectFixture : ProjectFixture {
+	TempFolder projectFolder;
+	ProjectPathScope projectPath{projectFolder.path};
+
+	std::string Save(const std::string& setName = "A",
+					 const std::string& nifName = "Shared.nif",
+					 SharedFilesCheck check = SharedFilesCheck::Now,
+					 const SliderSetIndex* index = nullptr) {
+		wxFileName setFile(wxString::FromUTF8((projectFolder.path / "SliderSets" / (setName + ".osp")).u8string()));
+		return project.Save(setFile, wxString::FromUTF8(setName), "Shared", wxString::FromUTF8(nifName), "meshes", setName, false, true, false, false, "", "", check, index);
+	}
+
+	std::filesystem::path DataPath(const std::string& fileName) const { return projectFolder.path / "ShapeData" / "Shared" / fileName; }
+
+	// A second project in its own file that uses the shared NIF, with data of its own in the shared .osd
+	void AddOtherProject() {
+		SliderSet other;
+		other.SetName("B");
+		other.SetDataFolder("Shared");
+		other.SetInputFile("Shared.nif");
+		other.AddShapeTarget("Skirt", "Skirt");
+		size_t slider = other.CreateSlider("Flare");
+		other[slider].AddDataFile("Skirt", "SkirtFlare", "Shared.osd" + std::string(PathSepStr) + "SkirtFlare");
+
+		SliderSetFile otherFile;
+		otherFile.New((projectFolder.path / "SliderSets" / "B.osp").u8string());
+		otherFile.UpdateSet(other);
+		REQUIRE(otherFile.Save());
+
+		OSDataFile osd;
+		REQUIRE(osd.Read(DataPath("Shared.osd").u8string()));
+		osd.SetDataDiff("SkirtFlare", TargetDataDiffs{{0, Vector3(1.0f, 0.0f, 0.0f)}});
+		REQUIRE(osd.Write(DataPath("Shared.osd").u8string()));
+	}
+
+	std::set<std::string> OSDDataNames() const {
+		OSDataFile osd;
+		REQUIRE(osd.Read(DataPath("Shared.osd").u8string()));
+		std::set<std::string> names;
+		for (auto& data : osd.GetDataDiffs())
+			names.insert(data.first);
+		return names;
+	}
+};
+} // namespace
+
+TEST_CASE("Saving keeps the slider data of other projects in the same .osd file", "[OutfitProject]") {
+	SavedProjectFixture f;
+	REQUIRE(f.Save().empty());
+	CHECK(f.OSDDataNames() == std::set<std::string>{"BodyGrow"});
+
+	f.AddOtherProject();
+	REQUIRE(f.Save().empty());
+	CHECK(f.OSDDataNames() == std::set<std::string>{"BodyGrow", "SkirtFlare"});
+
+	// Without the other project, its data isn't kept
+	std::filesystem::remove(f.projectFolder.path / "SliderSets" / "B.osp");
+	REQUIRE(f.Save().empty());
+	CHECK(f.OSDDataNames() == std::set<std::string>{"BodyGrow"});
+}
+
+TEST_CASE("Saving asks before a shared NIF file loses shapes that other projects use", "[OutfitProject]") {
+	SavedProjectFixture f;
+	REQUIRE(f.Save().empty());
+	f.AddOtherProject();
+
+	// The unattended host answers no, so nothing is written
+	f.project.DeleteShape(f.skirt);
+	CHECK_FALSE(f.Save().empty());
+
+	NifFile nif;
+	REQUIRE(nif.Load(f.DataPath("Shared.nif")) == 0);
+	CHECK(nif.FindBlockByName<NiShape>("Skirt"));
+
+	// A NIF of its own is fine
+	CHECK(f.Save("A", "Own.nif").empty());
+}
+
+TEST_CASE("Saving without looking for other projects keeps all other data in the .osd file", "[OutfitProject]") {
+	SavedProjectFixture f;
+	REQUIRE(f.Save().empty());
+	f.AddOtherProject();
+	std::filesystem::remove(f.projectFolder.path / "SliderSets" / "B.osp");
+
+	// Nobody uses SkirtFlare any more, but that isn't known without looking
+	REQUIRE(f.Save("A", "Shared.nif", SharedFilesCheck::Skip).empty());
+	CHECK(f.OSDDataNames() == std::set<std::string>{"BodyGrow", "SkirtFlare"});
+
+	REQUIRE(f.Save().empty());
+	CHECK(f.OSDDataNames() == std::set<std::string>{"BodyGrow"});
+
+	// It doesn't ask about shapes of the NIF file either
+	f.AddOtherProject();
+	f.project.DeleteShape(f.skirt);
+	CHECK(f.Save("A", "Shared.nif", SharedFilesCheck::Skip).empty());
+}
+
+TEST_CASE("Saving uses the index loaded before for the same files", "[OutfitProject]") {
+	SavedProjectFixture f;
+	REQUIRE(f.Save().empty());
+	f.AddOtherProject();
+	const std::string projectPath = f.projectFolder.path.u8string();
+
+	SliderSetIndex index(projectPath, {"Shared.nif", "Shared.osd"});
+	REQUIRE(f.Save("A", "Shared.nif", SharedFilesCheck::Index, &index).empty());
+	CHECK(f.OSDDataNames() == std::set<std::string>{"BodyGrow", "SkirtFlare"});
+
+	std::filesystem::remove(f.projectFolder.path / "SliderSets" / "B.osp");
+	SliderSetIndex withoutOther(projectPath, {"Shared.nif", "Shared.osd"});
+	REQUIRE(f.Save("A", "Shared.nif", SharedFilesCheck::Index, &withoutOther).empty());
+	CHECK(f.OSDDataNames() == std::set<std::string>{"BodyGrow"});
+
+	// An index for other files says nothing about these, so all data is kept
+	f.AddOtherProject();
+	std::filesystem::remove(f.projectFolder.path / "SliderSets" / "B.osp");
+	SliderSetIndex otherFiles(projectPath, {"Other.nif", "Other.osd"});
+	REQUIRE(f.Save("A", "Shared.nif", SharedFilesCheck::Index, &otherFiles).empty());
+	CHECK(f.OSDDataNames() == std::set<std::string>{"BodyGrow", "SkirtFlare"});
+}
+
+namespace {
+// A variant or add-on of the saved fixture project "A", which has "Grow" data for the body and the skirt
+struct DerivedProjectFixture : SavedProjectFixture {
+	NonInteractiveHost derivedHost;
+	OutfitProject derived{skeleton, &derivedHost, false};
+
+	explicit DerivedProjectFixture(bool addOn) {
+		TargetDataDiffs grow;
+		for (uint16_t i = 0; i < skirt->GetNumVertices(); i++)
+			grow[i] = Vector3(0.0f, 0.0f, 0.5f);
+		project.SetSliderFromDiff("Grow", skirt, grow);
+		REQUIRE(Save().empty());
+
+		REQUIRE(derived.CreateFromBase((projectFolder.path / "SliderSets" / "A.osp").u8string(), "A", addOn, addOn ? "A Extra" : "A Variant") == 0);
+	}
+
+	std::string SaveDerived(const std::string& nifName) {
+		wxFileName setFile(wxString::FromUTF8((projectFolder.path / "SliderSets" / "Derived.osp").u8string()));
+		return derived.Save(setFile, derived.mOutfitName, "Shared", wxString::FromUTF8(nifName), "meshes", "Derived", false, true, false, false, "", "");
+	}
+
+	SliderSet LoadSaved(const std::string& setName) {
+		SliderSetFile file((projectFolder.path / "SliderSets" / "Derived.osp").u8string());
+		SliderSet set;
+		REQUIRE(file.GetSet(setName, set, true, "", false) == 0);
+		return set;
+	}
+
+	std::set<std::string> DataNames(const std::string& osdName) const {
+		std::set<std::string> names;
+		OSDataFile osd;
+		if (osd.Read(DataPath(osdName).u8string()))
+			for (auto& data : osd.GetDataDiffs())
+				names.insert(data.first);
+		return names;
+	}
+
+	NiShape* DerivedShape(const std::string& name) { return derived.GetWorkNif()->FindBlockByName<NiShape>(name); }
+};
+
+const DiffInfo* FindDataFile(SliderSet& set, const std::string& sliderName, const std::string& target) {
+	for (auto& df : set[sliderName].dataFiles)
+		if (df.targetName == target)
+			return &df;
+	return nullptr;
+}
+} // namespace
+
+TEST_CASE("Variants only save the slider data they change", "[OutfitProject]") {
+	DerivedProjectFixture f(false);
+	REQUIRE(f.SaveDerived("A Variant.nif").empty());
+
+	SliderSet saved = f.LoadSaved("A Variant");
+	CHECK(saved.GetBaseProjectName() == "A");
+	CHECK_FALSE(saved.GetBaseProjectID().empty());
+	CHECK_FALSE(saved.GetProjectID().empty());
+	CHECK(saved.GetProjectID() != saved.GetBaseProjectID());
+	CHECK(saved["Grow"].bInherited);
+	CHECK(FindDataFile(saved, "Grow", "Skirt")->bInherited);
+	CHECK(f.DataNames("A Variant.osd").empty());
+	CHECK(f.DataNames("Shared.osd") == std::set<std::string>{"BodyGrow", "SkirtGrow"});
+
+	// Editing inherited data makes it an override of the variant's own
+	NiShape* skirt = f.DerivedShape("Skirt");
+	REQUIRE(skirt);
+	f.derived.EnsureSliderDataLocal("Grow", skirt);
+	f.derived.SetSliderFromDiff("Grow", skirt, TargetDataDiffs{{0, Vector3(0.0f, 0.0f, 2.0f)}});
+	REQUIRE(f.SaveDerived("A Variant.nif").empty());
+
+	saved = f.LoadSaved("A Variant");
+	CHECK_FALSE(FindDataFile(saved, "Grow", "Skirt")->bInherited);
+	CHECK(FindDataFile(saved, "Grow", "Body")->bInherited);
+	CHECK(f.DataNames("A Variant.osd") == std::set<std::string>{"SkirtGrow"});
+
+	std::vector<SliderDataLocation> locations;
+	f.derived.GetSliderDataLocations(locations, "Grow");
+	for (auto& location : locations) {
+		CHECK(location.inherited == (location.key.targetName == "Body"));
+		CHECK(location.overridden == (location.key.targetName == "Skirt"));
+	}
+
+	// Reverting brings back the base project's data
+	EditorState editor;
+	ProjectOperations ops{f.derived, editor};
+	std::vector<Vector3> deltas;
+	REQUIRE(ops.GetSliderDeltas(skirt, "Grow", deltas).ok);
+	CHECK(deltas[0].z == Catch::Approx(2.0f));
+
+	SliderDataKey skirtKey{"Grow", "Skirt", "SkirtGrow"};
+	REQUIRE(f.derived.RevertSliderDataToBase(skirtKey));
+	REQUIRE(ops.GetSliderDeltas(skirt, "Grow", deltas).ok);
+	CHECK(deltas[0].z == Catch::Approx(0.5f));
+	CHECK(deltas[5].z == Catch::Approx(0.5f));
+
+	REQUIRE(f.SaveDerived("A Variant.nif").empty());
+	saved = f.LoadSaved("A Variant");
+	CHECK(FindDataFile(saved, "Grow", "Skirt")->bInherited);
+}
+
+TEST_CASE("A variant can't save over the NIF file of its base project", "[OutfitProject]") {
+	DerivedProjectFixture f(false);
+	CHECK_FALSE(f.SaveDerived("Shared.nif").empty());
+	CHECK(f.SaveDerived("A Variant.nif").empty());
+}
+
+TEST_CASE("Variants hide the base sliders they delete or rename", "[OutfitProject]") {
+	DerivedProjectFixture f(false);
+	f.derived.AddEmptySlider("Own");
+	CHECK_FALSE(f.derived.SliderFromBase("Own"));
+	CHECK(f.derived.SliderFromBase("Grow"));
+
+	// Renaming takes the slider's data from the base project
+	CHECK(f.derived.RenameDisconnectsFromBase("Grow", "").size() == 2);
+	CHECK(f.derived.RenameDisconnectsFromBase("", "Skirt").size() == 1);
+	CHECK(f.derived.RenameDisconnectsFromBase("Own", "").empty());
+
+	size_t growIndex = 0;
+	REQUIRE(f.derived.SliderIndexFromName("Grow", growIndex));
+	f.derived.SetSliderName(growIndex, "Lift");
+	CHECK(f.derived.RenameDisconnectsFromBase("Lift", "").empty());
+	REQUIRE(f.SaveDerived("A Variant.nif").empty());
+
+	SliderSet saved = f.LoadSaved("A Variant");
+	CHECK(saved.GetRemovedSliders() == std::vector<std::string>{"Grow"});
+	CHECK_FALSE(saved["Lift"].bInherited);
+	CHECK(f.DataNames("A Variant.osd") == std::set<std::string>{"BodyLift", "SkirtLift"});
+
+	// With the base project merged in, Grow stays left out
+	SliderSetFile file((f.projectFolder.path / "SliderSets" / "Derived.osp").u8string());
+	SliderSet resolved;
+	REQUIRE(file.GetSet("A Variant", resolved) == 0);
+	CHECK_FALSE(resolved.SliderExists("Grow"));
+	CHECK(resolved.SliderExists("Lift"));
+}
+
+TEST_CASE("Add-ons save their own slider data without a NIF file", "[OutfitProject]") {
+	DerivedProjectFixture f(true);
+	auto nifTime = std::filesystem::last_write_time(f.DataPath("Shared.nif"));
+
+	f.derived.AddEmptySlider("Extra");
+	NiShape* skirt = f.DerivedShape("Skirt");
+	REQUIRE(skirt);
+	f.derived.SetSliderFromDiff("Extra", skirt, TargetDataDiffs{{0, Vector3(1.0f, 0.0f, 0.0f)}});
+
+	// The NIF name passed in doesn't matter, an add-on uses the base project's
+	REQUIRE(f.SaveDerived("Ignored.nif").empty());
+	CHECK_FALSE(std::filesystem::exists(f.DataPath("Ignored.nif")));
+	CHECK(std::filesystem::last_write_time(f.DataPath("Shared.nif")) == nifTime);
+	CHECK(f.DataNames("A Extra.osd") == std::set<std::string>{"SkirtExtra"});
+	CHECK(f.DataNames("Shared.osd") == std::set<std::string>{"BodyGrow", "SkirtGrow"});
+
+	SliderSetFile file((f.projectFolder.path / "SliderSets" / "Derived.osp").u8string());
+	CHECK(file.IsAddOn("A Extra"));
+	SliderSet saved = f.LoadSaved("A Extra");
+	CHECK(saved.GetSliderDataFile() == "A Extra.osd");
+	CHECK(saved.GetInputFile() == "Shared.nif");
+	CHECK(saved.GetShapeVertexCount("Skirt") == skirt->GetNumVertices());
+
+	// Changed shapes can't be saved with an add-on, the unattended host doesn't make it a variant
+	f.derived.DeleteShape(skirt);
+	CHECK_FALSE(f.SaveDerived("Ignored.nif").empty());
+}
+
+TEST_CASE("A copy of a project with the same NIF file becomes an add-on of it", "[OutfitProject]") {
+	// Issue #626: the copy only added sliders, but saved everything into the original's .osd file
+	DerivedProjectFixture f(false);
+	std::string baseFile = (f.projectFolder.path / "SliderSets" / "A.osp").u8string();
+
+	NonInteractiveHost copyHost;
+	OutfitProject copy{f.skeleton, &copyHost, false};
+	REQUIRE(copy.LoadFromSliderSet(baseFile, "A") == 0);
+	REQUIRE(copy.ReloadReferenceShape() == 0);
+	copy.AddEmptySlider("Extra");
+	NiShape* skirt = copy.GetWorkNif()->FindBlockByName<NiShape>("Skirt");
+	copy.SetSliderFromDiff("Extra", skirt, TargetDataDiffs{{0, Vector3(1.0f, 0.0f, 0.0f)}});
+
+	wxFileName copyFile(wxString::FromUTF8((f.projectFolder.path / "SliderSets" / "Derived.osp").u8string()));
+	REQUIRE(copy.Save(copyFile, "B", "Shared", "Shared.nif", "meshes", "B", false, true, false, false, "", "").empty());
+	CHECK(f.DataNames("Shared.osd") == std::set<std::string>{"BodyGrow", "SkirtGrow", "SkirtExtra"});
+
+	CHECK(copy.BaseGeometryMatches(baseFile, "A"));
+	REQUIRE(copy.SetBaseProject(baseFile, "A", true));
+	CHECK(copy.SliderFromBase("Grow"));
+	CHECK_FALSE(copy.SliderFromBase("Extra"));
+	REQUIRE(copy.Save(copyFile, "B", "Shared", "Shared.nif", "meshes", "B", false, true, false, false, "", "").empty());
+	CHECK(f.DataNames("B.osd") == std::set<std::string>{"SkirtExtra"});
+
+	SliderSetFile savedFile(copyFile.GetFullPath().ToUTF8().data());
+	CHECK(savedFile.IsAddOn("B"));
+	SliderSet saved;
+	REQUIRE(savedFile.GetSet("B", saved) == 0);
+	CHECK(saved.GetResolveStatus().baseFound);
+	CHECK(saved["Grow"].bInherited);
+	CHECK(FindDataFile(saved, "Grow", "Skirt")->bInherited);
+	CHECK_FALSE(FindDataFile(saved, "Extra", "Skirt")->bInherited);
+
+	// The original no longer keeps data for the copy
+	REQUIRE(f.Save().empty());
+	CHECK(f.DataNames("Shared.osd") == std::set<std::string>{"BodyGrow", "SkirtGrow"});
+}
+
+TEST_CASE("Clearing the base project makes an add-on a project of its own", "[OutfitProject]") {
+	DerivedProjectFixture f(true);
+	f.derived.ClearBaseProject();
+	CHECK_FALSE(f.derived.SliderFromBase("Grow"));
+	CHECK(f.derived.mBaseFile == "A Extra.nif");
+
+	REQUIRE(f.SaveDerived(f.derived.mBaseFile.ToUTF8().data()).empty());
+	CHECK(std::filesystem::exists(f.DataPath("A Extra.nif")));
+	CHECK(f.DataNames("A Extra.osd") == std::set<std::string>{"BodyGrow", "SkirtGrow"});
+
+	SliderSetFile file((f.projectFolder.path / "SliderSets" / "Derived.osp").u8string());
+	CHECK_FALSE(file.IsAddOn("A Extra"));
+	SliderSet saved = f.LoadSaved("A Extra");
+	CHECK_FALSE(saved.HasBaseProject());
+	CHECK_FALSE(saved["Grow"].bInherited);
+}
+
+TEST_CASE("BodySlide conforms add-on sliders like Outfit Studio does", "[OutfitProject]") {
+	ProjectFixture f;
+
+	// A morph that differs per vertex, so that the weighting of the nearest vertices matters
+	std::vector<Vector3> bodyVerts;
+	f.project.GetWorkNif()->GetVertsForShape(f.body, bodyVerts);
+	TargetDataDiffs grow;
+	for (uint16_t i = 0; i < bodyVerts.size(); i++)
+		grow[i] = Vector3(0.1f * bodyVerts[i].x, 0.0f, 0.5f + 0.2f * bodyVerts[i].y * bodyVerts[i].y);
+	f.project.SetSliderFromDiff("Grow", f.body, grow);
+
+	REQUIRE(f.ops.ConformSliders({f.skirt}, ConformOptions()).ok);
+	std::vector<Vector3> expected;
+	REQUIRE(f.ops.GetSliderDeltas(f.skirt, "Grow", expected).ok);
+
+	// BodySlide has the body and the outfit in NIF files of their own
+	NifFile bodyNif;
+	NifFile skirtNif;
+	REQUIRE(bodyNif.Load(f.folder.path / "Body.nif") == 0);
+	REQUIRE(skirtNif.Load(f.folder.path / "Skirt.nif") == 0);
+	AnimInfo bodyAnim(f.skeleton);
+	AnimInfo skirtAnim(f.skeleton);
+	LoadConformAnim(bodyAnim, bodyNif);
+	LoadConformAnim(skirtAnim, skirtNif);
+
+	DiffDataSets bodyDiffs;
+	bodyDiffs.LoadSet("BodyGrow", "Body", grow);
+
+	auto results = ConformShapesData(bodyNif, bodyNif.FindBlockByName<NiShape>("Body"), bodyAnim, bodyDiffs, skirtNif, skirtAnim, {"Skirt"}, {{"Grow", "BodyGrow"}});
+	REQUIRE(results.count("Skirt"));
+	const TargetDataDiffs& conformed = results["Skirt"]["Grow"];
+
+	REQUIRE(expected.size() == f.skirt->GetNumVertices());
+	for (uint16_t i = 0; i < expected.size(); i++) {
+		auto diff = conformed.find(i);
+		Vector3 actual = diff != conformed.end() ? diff->second : Vector3();
+		CHECK(actual.x == Catch::Approx(expected[i].x).margin(1e-5));
+		CHECK(actual.y == Catch::Approx(expected[i].y).margin(1e-5));
+		CHECK(actual.z == Catch::Approx(expected[i].z).margin(1e-5));
+	}
+}
+
+namespace {
+// Saves an add-on "<base> Extra" of the saved fixture project <base> with an "Extra" slider that moves the body up by <up>
+std::string SaveBodyAddOn(SavedProjectFixture& f, const std::string& baseName = "A", float up = 2.0f) {
+	const std::string addOnName = baseName + " Extra";
+	const std::string setsPath = (f.projectFolder.path / "SliderSets" / (baseName + ".osp")).u8string();
+	SliderSetFile baseFile(setsPath);
+	REQUIRE_FALSE(baseFile.fail());
+	SliderSet base;
+	REQUIRE(baseFile.GetSet(baseName, base) == 0);
+
+	SliderSet addOn;
+	addOn.SetName(addOnName);
+	addOn.SetProjectID(SliderSet::GenerateProjectID());
+	addOn.SetDataFolder(base.GetDefaultDataFolder());
+	addOn.SetInputFile(base.GetInputFile());
+	addOn.SetOutputPath(base.GetOutputPath());
+	addOn.SetOutputFile(base.GetOutputFile());
+	addOn.SetAddOn(true);
+	addOn.SetSliderDataFile(addOnName + ".osd");
+	addOn.SetBaseProject("", baseName, base.GetProjectID());
+	for (auto shape = base.ShapesBegin(); shape != base.ShapesEnd(); ++shape)
+		addOn.AddShapeTarget(shape->first, shape->second.targetShape);
+	addOn[addOn.CreateSlider("Extra")].AddDataFile("Body", "BodyExtra", addOnName + ".osd" + std::string(PathSepStr) + "BodyExtra");
+
+	SliderSetFile file;
+	file.New((f.projectFolder.path / "SliderSets" / (addOnName + ".osp")).u8string());
+	file.UpdateSet(addOn);
+	REQUIRE(file.Save());
+
+	OSDataFile osd;
+	TargetDataDiffs extra;
+	for (uint16_t i = 0; i < f.body->GetNumVertices(); i++)
+		extra[i] = Vector3(0.0f, 0.0f, up);
+	osd.SetDataDiff("BodyExtra", extra);
+	REQUIRE(osd.Write(f.DataPath(addOnName + ".osd").u8string()));
+	return addOn.GetProjectID();
+}
+} // namespace
+
+TEST_CASE("Loading a reference can load the sliders of its add-ons", "[OutfitProject]") {
+	SavedProjectFixture f;
+	REQUIRE(f.Save().empty());
+	const std::string addOnID = SaveBodyAddOn(f);
+
+	ReferenceSource source;
+	source.file = (f.projectFolder.path / "SliderSets" / "A.osp").u8string();
+	source.set = "A";
+	source.shape = "Body";
+	source.mergeSliders = true;
+	source.mergeZaps = true;
+	source.loadAddOns = true;
+
+	std::vector<std::string> addOnSliders;
+	REQUIRE(f.ops.LoadReference(source, &addOnSliders).ok);
+	f.host.BuildMeshes();
+	CHECK(addOnSliders == std::vector<std::string>{"Extra"});
+	REQUIRE(f.project.ValidSlider("Extra"));
+	CHECK(f.project.activeSet["Extra"].addOnName == "A Extra");
+	CHECK(f.project.activeSet["Extra"].addOnID == addOnID);
+
+	NiShape* body = f.project.GetBaseShape();
+	REQUIRE(body);
+	std::vector<Vector3> deltas;
+	REQUIRE(f.ops.GetSliderDeltas(body, "Extra", deltas).ok);
+	CHECK(deltas[0].z == Catch::Approx(2.0f));
+
+	// Conformed and saved, the slider still needs its add-on
+	NiShape* skirt = f.project.GetWorkNif()->FindBlockByName<NiShape>("Skirt");
+	REQUIRE(skirt);
+	REQUIRE(f.ops.ConformSliders({skirt}, ConformOptions()).ok);
+	REQUIRE(f.ops.GetSliderDeltas(skirt, "Extra", deltas).ok);
+	CHECK(deltas[0].z == Catch::Approx(2.0f).margin(1e-4));
+
+	REQUIRE(f.Save("B", "B.nif").empty());
+	SliderSetFile savedFile((f.projectFolder.path / "SliderSets" / "B.osp").u8string());
+	SliderSet saved;
+	REQUIRE(savedFile.GetSet("B", saved) == 0);
+	CHECK(saved["Extra"].addOnName == "A Extra");
+	CHECK(saved["Extra"].addOnID == addOnID);
+	CHECK_FALSE(saved["Grow"].NeedsAddOn());
+}
+
+TEST_CASE("Loading the add-ons of another reference merges sliders the outfit already has", "[OutfitProject]") {
+	SavedProjectFixture f;
+
+	// Two bodies, each with an add-on that has a slider of the same name
+	REQUIRE(f.Save("C", "Shared.nif").empty());
+	REQUIRE(f.Save().empty());
+	const std::string addOnA = SaveBodyAddOn(f, "A", 2.0f);
+	const std::string addOnC = SaveBodyAddOn(f, "C", 3.0f);
+
+	ReferenceSource source;
+	source.file = (f.projectFolder.path / "SliderSets" / "A.osp").u8string();
+	source.set = "A";
+	source.shape = "Body";
+	source.mergeSliders = true;
+	source.mergeZaps = true;
+	source.loadAddOns = true;
+	REQUIRE(f.ops.LoadReference(source).ok);
+	f.host.BuildMeshes();
+
+	NiShape* skirt = f.project.GetWorkNif()->FindBlockByName<NiShape>("Skirt");
+	REQUIRE(skirt);
+	REQUIRE(f.ops.ConformSliders({skirt}, ConformOptions()).ok);
+	std::vector<Vector3> deltas;
+	REQUIRE(f.ops.GetSliderDeltas(skirt, "Extra", deltas).ok);
+	CHECK(deltas[0].z == Catch::Approx(2.0f).margin(1e-4));
+
+	// The other body replaces the reference, the outfit keeps its sliders
+	f.project.DeleteShape(f.project.GetBaseShape());
+	source.file = (f.projectFolder.path / "SliderSets" / "C.osp").u8string();
+	source.set = "C";
+	std::vector<std::string> addOnSliders;
+	REQUIRE(f.ops.LoadReference(source, &addOnSliders).ok);
+	f.host.BuildMeshes();
+	CHECK(addOnSliders == std::vector<std::string>{"Extra"});
+
+	NiShape* body = f.project.GetBaseShape();
+	REQUIRE(body);
+	REQUIRE(f.ops.GetSliderDeltas(body, "Extra", deltas).ok);
+	CHECK(deltas[0].z == Catch::Approx(3.0f));
+
+	// The conformed data of the outfit stays, and the slider now needs the add-on of the new reference
+	REQUIRE(f.ops.GetSliderDeltas(skirt, "Extra", deltas).ok);
+	CHECK(deltas[0].z == Catch::Approx(2.0f).margin(1e-4));
+
+	const SliderData& extra = f.project.activeSet["Extra"];
+	CHECK(extra.addOnName == "C Extra");
+	CHECK(extra.addOnID == addOnC);
+	CHECK(std::count_if(extra.dataFiles.begin(), extra.dataFiles.end(), [](const DiffInfo& df) { return df.targetName == "Body"; }) == 1);
+	CHECK(addOnA != addOnC);
+}
+
+TEST_CASE("The reference keeps its data folders when it's unset and set again", "[OutfitProject]") {
+	SavedProjectFixture f;
+	REQUIRE(f.Save().empty());
+
+	// Bodies like CBBE have a target that isn't the shape's name, which unsetting the reference renames, and data
+	// names can be other than the target and slider name
+	const auto bodyCase = GENERATE(std::make_pair(std::string("Body"), std::string("BodyGrow")),
+								   std::make_pair(std::string("BaseShape"), std::string("BaseShapeGrow")),
+								   std::make_pair(std::string("BaseShape"), std::string("BodyGrowth")));
+	const std::string bodyTarget = bodyCase.first;
+	const std::string bodyData = bodyCase.second;
+	if (bodyTarget != "Body") {
+		SliderSet body;
+		body.SetName("A");
+		body.SetDataFolder("Shared");
+		body.SetInputFile("Shared.nif");
+		body.AddShapeTarget("Body", bodyTarget);
+		body[body.CreateSlider("Grow")].AddDataFile(bodyTarget, bodyData, "Shared.osd" + std::string(PathSepStr) + bodyData);
+
+		SliderSetFile bodyFile;
+		bodyFile.New((f.projectFolder.path / "SliderSets" / "A.osp").u8string());
+		bodyFile.UpdateSet(body);
+		REQUIRE(bodyFile.Save());
+
+		OSDataFile osd;
+		REQUIRE(osd.Read(f.DataPath("Shared.osd").u8string()));
+		auto* grow = osd.GetDataDiff("BodyGrow");
+		REQUIRE((grow && *grow));
+		const TargetDataDiffs growDiffs = **grow;
+		osd.SetDataDiff(bodyData, growDiffs);
+		REQUIRE(osd.Write(f.DataPath("Shared.osd").u8string()));
+	}
+
+	// An outfit in a data folder of its own, saved without a reference
+	const std::string outfitFile = (f.projectFolder.path / "SliderSets" / "B.osp").u8string();
+	auto saveOutfit = [&](OutfitProject& project, bool copyRef) {
+		return project.Save(wxFileName(wxString::FromUTF8(outfitFile)), "B", "Outfit", "B.nif", "meshes", "B", false, copyRef, false, false, "", "");
+	};
+	f.project.DeleteShape(f.body);
+	REQUIRE(saveOutfit(f.project, false).empty());
+
+	// The body loaded as reference has its data in the body's folder
+	NonInteractiveHost host;
+	OutfitProject outfit{f.skeleton, &host, false};
+	REQUIRE(outfit.LoadFromSliderSet(outfitFile, "B") == 0);
+	REQUIRE(outfit.LoadReference((f.projectFolder.path / "SliderSets" / "A.osp").u8string(), "A", "Body", false, false, true) == 0);
+	NiShape* body = outfit.GetBaseShape();
+	REQUIRE(body);
+
+	auto checkSaved = [&]() {
+		SliderSetFile file(outfitFile);
+		SliderSet saved;
+		REQUIRE(file.GetSet("B", saved) == 0);
+
+		// Add-ons of the body know the shape by the body's target
+		CHECK(saved.ShapeToTarget("Body") == bodyTarget);
+		std::vector<std::string> folders = saved.GetShapeDataFolders("Body");
+		CHECK(std::find(folders.begin(), folders.end(), "Shared") != folders.end());
+
+		const std::string dataName = saved["Grow"].TargetDataName(saved.ShapeToTarget("Body"));
+		const DiffInfo* data = saved["Grow"].GetDataFile(dataName);
+		REQUIRE(data);
+		CHECK_FALSE(data->bLocal);
+
+		saved.SetBaseDataPath((f.projectFolder.path / "ShapeData").u8string());
+		DiffDataSets diffs;
+		saved.LoadSetDiffData(diffs, "Body");
+		TargetDataDiffs* grow = diffs.GetDiffSet(dataName);
+		REQUIRE(grow);
+		CHECK((*grow)[0].z == Catch::Approx(1.0f));
+		return saved;
+	};
+
+	REQUIRE(saveOutfit(outfit, true).empty());
+	checkSaved();
+
+	EditorState editor;
+	ProjectOperations ops{outfit, editor};
+	auto checkMorph = [&]() {
+		std::vector<Vector3> deltas;
+		REQUIRE(ops.GetSliderDeltas(body, "Grow", deltas).ok);
+		REQUIRE(!deltas.empty());
+		CHECK(deltas[0].z == Catch::Approx(1.0f));
+	};
+
+	// Unset, the body is a shape of the outfit that still has the body's data
+	outfit.SetBaseShape(nullptr);
+	checkMorph();
+	REQUIRE(saveOutfit(outfit, true).empty());
+	CHECK(checkSaved().GetReferenceProjectName().empty());
+
+	// Set again, it is the body's reference shape again, with none of its data left as outfit data
+	outfit.SetBaseShape(body);
+	checkMorph();
+	CHECK(outfit.morpher.GetResultDiffSize(bodyTarget, "Grow") == 0);
+	REQUIRE(saveOutfit(outfit, true).empty());
+	SliderSet saved = checkSaved();
+	CHECK(saved.GetReferenceProjectName() == "A");
+	CHECK(saved.GetReferenceShapeName() == "Body");
+
+	// Another shape as reference for a while, as for weight copies
+	outfit.SetBaseShape(outfit.GetWorkNif()->FindBlockByName<NiShape>("Skirt"));
+	outfit.SetBaseShape(body);
+	REQUIRE(saveOutfit(outfit, true).empty());
+	CHECK(checkSaved().GetReferenceProjectName() == "A");
+
+	// The saved outfit loads with the body's data
+	NonInteractiveHost loadedHost;
+	OutfitProject loaded{f.skeleton, &loadedHost, false};
+	REQUIRE(loaded.LoadFromSliderSet(outfitFile, "B") == 0);
+	REQUIRE(loaded.ReloadReferenceShape() == 0);
+	REQUIRE(loaded.GetBaseShape());
+	CHECK(loaded.GetReferenceProjectName() == "A");
+	const std::string loadedData = loaded.activeSet["Grow"].TargetDataName(loaded.ShapeToTarget("Body"));
+	TargetDataDiffs* loadedGrow = loaded.baseDiffData.GetDiffSet(loadedData);
+	REQUIRE(loadedGrow);
+	CHECK((*loadedGrow)[0].z == Catch::Approx(1.0f));
+}
+
+namespace {
+// The data of a slider for a shape of a saved set, as BodySlide finds it
+std::unique_ptr<TargetDataDiffs> SavedSliderData(SavedProjectFixture& f, const std::string& setName, const std::string& sliderName, const std::string& shapeName) {
+	SliderSetFile file((f.projectFolder.path / "SliderSets" / (setName + ".osp")).u8string());
+	SliderSet saved;
+	REQUIRE(file.GetSet(setName, saved) == 0);
+	REQUIRE(saved.SliderExists(sliderName));
+	saved.SetBaseDataPath((f.projectFolder.path / "ShapeData").u8string());
+
+	DiffDataSets diffs;
+	saved.LoadSetDiffData(diffs, shapeName);
+	TargetDataDiffs* data = diffs.GetDiffSet(saved[sliderName].TargetDataName(saved.ShapeToTarget(shapeName)));
+	return data ? std::make_unique<TargetDataDiffs>(*data) : nullptr;
+}
+
+TargetDataDiffs SkirtDiff(SavedProjectFixture& f, float z) {
+	TargetDataDiffs diff;
+	for (uint16_t i = 0; i < f.skirt->GetNumVertices(); i++)
+		diff[i] = Vector3(0.0f, 0.0f, z);
+	return diff;
+}
+} // namespace
+
+TEST_CASE("After saving as another project, saving again writes the new project's files", "[OutfitProject]") {
+	SavedProjectFixture f;
+	f.project.SetSliderFromDiff("Grow", f.skirt, SkirtDiff(f, 0.5f));
+	REQUIRE(f.Save().empty());
+
+	// Another data folder, or another NIF and .osd file in the same one
+	const std::string dataFolder = GENERATE(std::string("Other"), std::string("Shared"));
+	auto saveAs = [&]() {
+		wxFileName setFile(wxString::FromUTF8((f.projectFolder.path / "SliderSets" / "C.osp").u8string()));
+		return f.project.Save(setFile, "C", wxString::FromUTF8(dataFolder), "Other.nif", "meshes", "C", false, true, false, false, "", "");
+	};
+	REQUIRE(saveAs().empty());
+
+	f.project.SetSliderFromDiff("Grow", f.skirt, SkirtDiff(f, 0.75f));
+	REQUIRE(saveAs().empty());
+
+	auto skirt = SavedSliderData(f, "C", "Grow", "Skirt");
+	REQUIRE(skirt);
+	CHECK((*skirt)[0].z == Catch::Approx(0.75f));
+	auto body = SavedSliderData(f, "C", "Grow", "Body");
+	REQUIRE(body);
+	CHECK((*body)[0].z == Catch::Approx(1.0f));
+
+	// The first project keeps what it had
+	auto firstSkirt = SavedSliderData(f, "A", "Grow", "Skirt");
+	REQUIRE(firstSkirt);
+	CHECK((*firstSkirt)[0].z == Catch::Approx(0.5f));
+}
+
+TEST_CASE("Saving without a reference keeps the choice to copy one", "[OutfitProject]") {
+	SavedProjectFixture f;
+	auto saveAs = [&](bool copyRef) {
+		wxFileName setFile(wxString::FromUTF8((f.projectFolder.path / "SliderSets" / "C.osp").u8string()));
+		return f.project.Save(setFile, "C", "Other", "Other.nif", "meshes", "C", false, copyRef, false, false, "", "");
+	};
+
+	// Without a reference the save dialog can't copy one
+	NiShape* body = f.project.GetBaseShape();
+	REQUIRE(body);
+	f.project.SetBaseShape(nullptr);
+	REQUIRE(saveAs(false).empty());
+	CHECK(f.project.mCopyRef);
+
+	// With a reference, the choice is remembered for the next save
+	f.project.SetBaseShape(body);
+	REQUIRE(saveAs(false).empty());
+	CHECK_FALSE(f.project.mCopyRef);
+}
+
+TEST_CASE("After saving into another data folder, a body loaded as reference keeps its own folder", "[OutfitProject]") {
+	SavedProjectFixture f;
+	REQUIRE(f.Save().empty());
+
+	// The same project, without the body, saved as an outfit in a folder of its own
+	const std::string outfitFile = (f.projectFolder.path / "SliderSets" / "B.osp").u8string();
+	auto saveOutfit = [&](bool copyRef) {
+		return f.project.Save(wxFileName(wxString::FromUTF8(outfitFile)), "B", "Outfit", "B.nif", "meshes", "B", false, copyRef, false, false, "", "");
+	};
+	f.project.DeleteShape(f.body);
+	REQUIRE(saveOutfit(false).empty());
+
+	REQUIRE(f.project.LoadReference((f.projectFolder.path / "SliderSets" / "A.osp").u8string(), "A", "Body", false, false, true) == 0);
+	CHECK(f.project.activeSet.GetDefaultDataFolder() == "Outfit");
+
+	auto checkSaved = [&]() {
+		SliderSetFile file(outfitFile);
+		SliderSet saved;
+		REQUIRE(file.GetSet("B", saved) == 0);
+		std::vector<std::string> folders = saved.GetShapeDataFolders("Body");
+		CHECK(std::find(folders.begin(), folders.end(), "Shared") != folders.end());
+		const DiffInfo* data = saved["Grow"].GetDataFile(saved["Grow"].TargetDataName("Body"));
+		REQUIRE(data);
+		CHECK_FALSE(data->bLocal);
+
+		auto body = SavedSliderData(f, "B", "Grow", "Body");
+		REQUIRE(body);
+		CHECK((*body)[0].z == Catch::Approx(1.0f));
+	};
+
+	REQUIRE(saveOutfit(true).empty());
+	checkSaved();
+
+	// As an outfit shape, the body's data is still the body's
+	f.project.SetBaseShape(nullptr);
+	REQUIRE(saveOutfit(true).empty());
+	checkSaved();
+}
+
+TEST_CASE("A reference that isn't saved into another data folder keeps finding its data", "[OutfitProject]") {
+	SavedProjectFixture f;
+	REQUIRE(f.Save().empty());
+
+	// The body of the same folder as reference, so its data has no folder of its own
+	REQUIRE(f.project.LoadReference((f.projectFolder.path / "SliderSets" / "A.osp").u8string(), "A", "Body", false, false, true) == 0);
+
+	const std::string outfitFile = (f.projectFolder.path / "SliderSets" / "B.osp").u8string();
+	auto saveOutfit = [&](bool copyRef) {
+		return f.project.Save(wxFileName(wxString::FromUTF8(outfitFile)), "B", "Outfit", "B.nif", "meshes", "B", false, copyRef, false, false, "", "");
+	};
+	REQUIRE(saveOutfit(false).empty());
+	REQUIRE(saveOutfit(true).empty());
+
+	SliderSetFile file(outfitFile);
+	SliderSet saved;
+	REQUIRE(file.GetSet("B", saved) == 0);
+	std::vector<std::string> folders = saved.GetShapeDataFolders("Body");
+	CHECK(std::find(folders.begin(), folders.end(), "Shared") != folders.end());
+
+	auto body = SavedSliderData(f, "B", "Grow", "Body");
+	REQUIRE(body);
+	CHECK((*body)[0].z == Catch::Approx(1.0f));
+}
+
+TEST_CASE("An add-on of an outfit can load a reference with add-ons and save", "[OutfitProject]") {
+	DerivedProjectFixture f(true);
+	SaveBodyAddOn(f);
+
+	EditorState editor;
+	ProjectOperations ops{f.derived, editor};
+
+	ReferenceSource source;
+	source.file = (f.projectFolder.path / "SliderSets" / "A.osp").u8string();
+	source.set = "A";
+	source.shape = "Body";
+	source.mergeSliders = true;
+	source.mergeZaps = true;
+	source.appendNewSliders = false;
+	source.loadAddOns = true;
+	REQUIRE(ops.LoadReference(source).ok);
+
+	// Only the add-on slider stays shown, so that conforming leaves the inherited sliders alone
+	REQUIRE(f.derived.ValidSlider("Extra"));
+	CHECK(f.derived.SliderShow("Extra"));
+	CHECK_FALSE(f.derived.SliderShow("Grow"));
+
+	// Loading the reference isn't a change to the base project's shapes
+	REQUIRE(f.SaveDerived("Ignored.nif").empty());
+	SliderSet saved = f.LoadSaved("A Extra");
+	CHECK(saved.IsAddOn());
+	CHECK(saved["Extra"].addOnName == "A Extra");
+
+	// A reference of another body replaces the base project's one, which isn't a change either
+	REQUIRE(f.derived.LoadReferenceNif(WriteGridNif(f.folder.path, "Other.nif", "OtherBody", 8, 0.0f), "OtherBody", true, true) == 0);
+	CHECK(f.SaveDerived("Ignored.nif").empty());
+
+	// Changed outfit shapes still can't be saved with an add-on
+	f.derived.DeleteShape(f.DerivedShape("Skirt"));
+	CHECK_FALSE(f.SaveDerived("Ignored.nif").empty());
+}
+
+namespace {
+// A chain prefix0 <- prefix1 <- ... <- prefix<count>, starting off the center line
+void AddBoneChain(OutfitProject& project, const std::string& prefix, int count) {
+	nifly::MatTransform root;
+	root.translation = Vector3(5.0f, 0.0f, 100.0f);
+	project.AddCustomBoneRef(prefix + "0", "", root);
+	for (int i = 1; i <= count; i++) {
+		nifly::MatTransform link;
+		link.translation = Vector3(1.0f, 0.5f, -10.0f);
+		link.rotation = nifly::RotVecToMat(Vector3(0.1f * i, 0.2f, -0.3f));
+		project.AddCustomBoneRef(prefix + std::to_string(i), prefix + std::to_string(i - 1), link);
+	}
+}
+} // namespace
+
+TEST_CASE("Duplicated bone chains keep their hierarchy and numbering", "[OutfitProject][bones]") {
+	ProjectFixture f;
+	AnimSkeleton& skel = f.skeleton;
+	AddBoneChain(f.project, "DupDress", 5);
+
+	const std::vector<std::string> chain = {"DupDress3", "DupDress1", "DupDress2", "DupDress5", "DupDress4"};
+	CHECK(f.project.NextFreeDuplicateSuffix(chain, "", "") == ".1");
+	// Renamed bones need no suffix while their names are free
+	CHECK(f.project.NextFreeDuplicateSuffix(chain, "Dress", "Skirt").empty());
+
+	std::vector<std::string> newNames;
+	std::string error;
+	REQUIRE(f.project.DuplicateBones(chain, "", "", ".1", std::nullopt, newNames, error));
+	CHECK(newNames == std::vector<std::string>{"DupDress3.1", "DupDress1.1", "DupDress2.1", "DupDress5.1", "DupDress4.1"});
+
+	for (int i = 1; i <= 5; i++) {
+		AnimBone* orig = skel.GetBonePtr("DupDress" + std::to_string(i));
+		AnimBone* copy = skel.GetBonePtr("DupDress" + std::to_string(i) + ".1");
+		REQUIRE(copy);
+		CHECK_FALSE(copy->isStandardBone);
+		CHECK(copy->xformToParent.IsNearlyEqualTo(orig->xformToParent));
+		CHECK(copy->xformToGlobal.IsNearlyEqualTo(orig->xformToGlobal));
+		CHECK(f.project.GetWorkAnim()->GetShapeBoneIndex("Body", copy->boneName) >= 0);
+		CHECK_FALSE(f.project.GetWorkAnim()->HasWeights("Body", copy->boneName));
+	}
+
+	// The top of the copy hangs from the original's parent, the rest from the copies
+	CHECK(skel.GetBonePtr("DupDress1.1")->parent == skel.GetBonePtr("DupDress0"));
+	for (int i = 2; i <= 5; i++)
+		CHECK(skel.GetBonePtr("DupDress" + std::to_string(i) + ".1")->parent == skel.GetBonePtr("DupDress" + std::to_string(i - 1) + ".1"));
+
+	// The originals are left alone
+	AnimBone* orig1 = skel.GetBonePtr("DupDress1");
+	CHECK(orig1->parent == skel.GetBonePtr("DupDress0"));
+	REQUIRE(orig1->children.size() == 1);
+	CHECK(orig1->children.front() == skel.GetBonePtr("DupDress2"));
+
+	// Names in use aren't taken again
+	CHECK(f.project.NextFreeDuplicateSuffix(chain, "", "") == ".2");
+	std::vector<std::string> again;
+	CHECK_FALSE(f.project.DuplicateBones(chain, "", "", ".1", std::nullopt, again, error));
+	CHECK_FALSE(error.empty());
+	CHECK(again.empty());
+
+	// Two bones can't get the same name, and a bone can't be duplicated twice at once
+	CHECK_FALSE(f.project.DuplicateBones({"DupDress1", "DupDress2"}, "1", "2", ".9", std::nullopt, again, error));
+	CHECK(skel.GetBoneRefCount("DupDress2.9") == 0);
+	CHECK_FALSE(f.project.DuplicateBones({"DupDress1", "DupDress1"}, "", "", ".9", std::nullopt, again, error));
+	CHECK(skel.GetBoneRefCount("DupDress1.9") == 0);
+
+	// The chain hangs from what the top of the selection hangs from
+	CHECK(f.project.DuplicateChainParents(chain) == std::set<std::string>{"DupDress0"});
+	CHECK(f.project.DuplicateChainParents({"DupDress1", "DupDress3"}) == std::set<std::string>{"DupDress0", "DupDress2"});
+}
+
+TEST_CASE("Duplicated bone chains can hang from another parent", "[OutfitProject][bones]") {
+	ProjectFixture f;
+	AnimSkeleton& skel = f.skeleton;
+	AddBoneChain(f.project, "ParChain", 3);
+
+	// The other side's root, mirrored
+	nifly::MatTransform otherRoot = skel.GetBonePtr("ParChain0")->xformToGlobal;
+	otherRoot.translation.x = -otherRoot.translation.x;
+	otherRoot.rotation = nifly::RotVecToMat(Vector3(0.0f, 0.0f, 0.4f));
+	f.project.AddCustomBoneRef("ParChainR0", "", otherRoot);
+
+	const std::vector<std::string> chain = {"ParChain1", "ParChain2", "ParChain3"};
+	std::vector<std::string> newNames;
+	std::string error;
+
+	// Unknown parents and the copies themselves are refused
+	CHECK_FALSE(f.project.DuplicateBones(chain, "Chain", "ChainR", "", std::string("NoSuchBone"), newNames, error));
+	CHECK_FALSE(f.project.DuplicateBones(chain, "Chain", "ChainR", "", std::string("ParChainR2"), newNames, error));
+	CHECK(skel.GetBoneRefCount("ParChainR1") == 0);
+
+	// The copies keep their place in the skeleton under the other parent
+	REQUIRE(f.project.DuplicateBones(chain, "Chain", "ChainR", "", std::string("ParChainR0"), newNames, error));
+	CHECK(newNames == std::vector<std::string>{"ParChainR1", "ParChainR2", "ParChainR3"});
+	CHECK(skel.GetBonePtr("ParChainR1")->parent == skel.GetBonePtr("ParChainR0"));
+	CHECK(skel.GetBonePtr("ParChainR2")->parent == skel.GetBonePtr("ParChainR1"));
+	for (int i = 1; i <= 3; i++) {
+		const std::string n = std::to_string(i);
+		CHECK(skel.GetBonePtr("ParChainR" + n)->xformToGlobal.IsNearlyEqualTo(skel.GetBonePtr("ParChain" + n)->xformToGlobal));
+	}
+
+	// Mirrored, they're the other side's chain
+	f.project.MirrorBonesX(newNames);
+	for (int i = 1; i <= 3; i++) {
+		const std::string n = std::to_string(i);
+		CHECK(skel.GetBonePtr("ParChainR" + n)->xformToGlobal.IsNearlyEqualTo(MirrorTransformX(skel.GetBonePtr("ParChain" + n)->xformToGlobal)));
+	}
+
+	// No parent at all
+	REQUIRE(f.project.DuplicateBones({"ParChain2"}, "", "", ".1", std::string(), newNames, error));
+	CHECK(skel.GetBonePtr("ParChain2.1")->parent == nullptr);
+	CHECK(skel.GetBonePtr("ParChain2.1")->xformToGlobal.IsNearlyEqualTo(skel.GetBonePtr("ParChain2")->xformToGlobal));
+}
+
+TEST_CASE("Duplicates don't reuse bones of their own hierarchy", "[OutfitProject][bones]") {
+	ProjectFixture f;
+	AnimSkeleton& skel = f.skeleton;
+
+	// A node left in the skeleton without weights, which the project bone hangs from
+	nifly::MatTransform up;
+	up.translation = Vector3(0.0f, 0.0f, 50.0f);
+	skel.AddCustomBone("LoopHair.1").SetTransformBoneToParent(up);
+	f.project.AddCustomBoneRef("LoopHair", "LoopHair.1", nifly::MatTransform());
+	REQUIRE(skel.GetBoneRefCount("LoopHair.1") == 0);
+
+	std::vector<std::string> newNames;
+	std::string error;
+	CHECK(f.project.DuplicateBoneConflicts({"LoopHair"}, {"LoopHair.1"}).front() == OutfitProject::DuplicateBoneConflict::ParentBone);
+	CHECK_FALSE(f.project.DuplicateBones({"LoopHair"}, "", "", ".1", std::nullopt, newNames, error));
+	CHECK(skel.GetBonePtr("LoopHair")->parent == skel.GetBonePtr("LoopHair.1"));
+	CHECK(skel.GetBonePtr("LoopHair.1")->parent == nullptr);
+	CHECK(f.project.NextFreeDuplicateSuffix({"LoopHair"}, "", "") == ".2");
+
+	// A leaf left in the skeleton can be reused
+	skel.AddCustomBone("LoopHair.2");
+	REQUIRE(f.project.DuplicateBones({"LoopHair"}, "", "", ".2", std::nullopt, newNames, error));
+	CHECK(skel.GetBonePtr("LoopHair.2")->parent == skel.GetBonePtr("LoopHair.1"));
+	CHECK(skel.GetBoneRefCount("LoopHair.2") > 0);
+
+	// A bone can't be its own copy, even when it isn't in the project
+	skel.AddCustomBone("LoopLeftover");
+	CHECK(f.project.DuplicateBoneConflicts({"LoopLeftover"}, {"LoopLeftover"}).front() == OutfitProject::DuplicateBoneConflict::Original);
+	CHECK_FALSE(f.project.DuplicateBones({"LoopLeftover"}, "", "", "", std::nullopt, newNames, error));
+}
+
+TEST_CASE("Duplicate bone names replace text and add a suffix", "[OutfitProject][bones]") {
+	CHECK(OutfitProject::DuplicateBoneName("DressBone1", "", "", ".1") == "DressBone1.1");
+	CHECK(OutfitProject::DuplicateBoneName("DressBoneL1", "L", "R", "") == "DressBoneR1");
+	CHECK(OutfitProject::DuplicateBoneName("aXa", "a", "bab", ".2") == "babXbab.2");
+}
+
+TEST_CASE("Mirrored bones go to the other side and the mesh stays", "[OutfitProject][bones]") {
+	ProjectFixture f;
+	AnimSkeleton& skel = f.skeleton;
+	AddBoneChain(f.project, "MirChain", 3);
+
+	std::unordered_map<uint16_t, float> weights{{0, 1.0f}, {5, 0.5f}};
+	f.project.GetWorkAnim()->SetWeights("Body", "MirChain2", weights);
+
+	std::map<std::string, nifly::MatTransform> before;
+	for (int i = 0; i <= 3; i++)
+		before[std::to_string(i)] = skel.GetBonePtr("MirChain" + std::to_string(i))->xformToGlobal;
+
+	std::vector<UndoStateBoneXform> xforms = f.project.MirrorBonesX({"MirChain3", "MirChain1", "MirChain2"});
+	REQUIRE(xforms.size() == 3);
+	CHECK(xforms[0].boneName == "MirChain1");
+	CHECK(xforms[2].boneName == "MirChain3");
+
+	CHECK(skel.GetBonePtr("MirChain0")->xformToGlobal.IsNearlyEqualTo(before["0"]));
+	for (int i = 1; i <= 3; i++) {
+		AnimBone* bone = skel.GetBonePtr("MirChain" + std::to_string(i));
+		CHECK(bone->xformToGlobal.IsNearlyEqualTo(MirrorTransformX(before[std::to_string(i)])));
+		CHECK(bone->parent == skel.GetBonePtr("MirChain" + std::to_string(i - 1)));
+	}
+	CHECK(skel.GetBonePtr("MirChain1")->xformToGlobal.translation.x < 0.0f);
+
+	// The skin binds follow the bones, so the mesh doesn't move
+	CHECK_FALSE(f.project.GetWorkAnim()->BoneHasInconsistentTransforms("Body", "MirChain2"));
+
+	f.project.ApplyBoneXforms(xforms, true);
+	for (int i = 1; i <= 3; i++)
+		CHECK(skel.GetBonePtr("MirChain" + std::to_string(i))->xformToGlobal.IsNearlyEqualTo(before[std::to_string(i)]));
+	CHECK_FALSE(f.project.GetWorkAnim()->BoneHasInconsistentTransforms("Body", "MirChain2"));
+
+	f.project.ApplyBoneXforms(xforms, false);
+	CHECK(skel.GetBonePtr("MirChain3")->xformToGlobal.IsNearlyEqualTo(MirrorTransformX(before["3"])));
 }

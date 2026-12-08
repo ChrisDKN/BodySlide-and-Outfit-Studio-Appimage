@@ -13,8 +13,6 @@ See the included LICENSE file
 #include <wx/stdpaths.h>
 #include <wx/utils.h>
 
-extern ConfigurationManager Config;
-
 std::string ProjectUtil::GetExeDir() {
 	return std::string(wxFileName(wxStandardPaths::Get().GetExecutablePath()).GetPath().ToUTF8());
 }
@@ -37,17 +35,12 @@ std::string ProjectUtil::GetProjectPath() {
 	std::string appDir = Config["AppDir"];
 	std::string gameDataPath = Config["GameDataPath"];
 
-	// First priority: an explicitly configured ProjectPath. This has to be
-	// resolved ahead of the appDir check below, otherwise an appDir that merely
-	// happens to contain a SliderSets directory silently overrides the path the
-	// user actually asked for.
+	// First priority: configured ProjectPath (if set)
 	if (!projectPath.empty() && wxDir::Exists(projectPath)) {
 		return projectPath;
 	}
 
-	// A SliderSets directory beside the app marks it as a self-contained
-	// install -- the usual Windows layout, where BodySlide is unpacked into
-	// Data/CalienteTools/BodySlide and its data sits next to the executable.
+	// Then the app dir, if it has project files
 	if (wxDir::Exists(PlatformUtil::ResolveCaseInsensitivePath(appDir + PathSepStr + "SliderSets"))) {
 		return appDir;
 	}

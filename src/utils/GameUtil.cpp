@@ -8,9 +8,11 @@ See the included LICENSE file
 #include "FileSearchUtil.h"
 #include "PlatformUtil.h"
 #include "StringStuff.h"
-#include "../../lib/FSEngine/FSManager.h"
+#include "TargetGame.h"
+#include "FSEngine/FSManager.h"
 
 #include <wx/dir.h>
+#include <wx/filename.h>
 #include <wx/log.h>
 #include <wx/textfile.h>
 #include <wx/tokenzr.h>
@@ -22,9 +24,7 @@ See the included LICENSE file
 	#include <wx/msw/registry.h>
 #endif
 
-extern ConfigurationManager Config;
-
-// TargetGames mapping - must match enum in BodySlideApp.h and OutfitStudio.h
+// TargetGames mapping - must match the enum in utils/TargetGame.h
 // enum TargetGame { FO3, FONV, SKYRIM, FO4, SKYRIMSE, FO4VR, SKYRIMVR, FO76, OB, SF };
 namespace GameUtil {
 const std::array<wxString, 10> TargetGames = {
@@ -34,30 +34,6 @@ const std::array<wxString, 10> TargetGames = {
 } // namespace GameUtil
 
 namespace {
-struct SkeletonDefault {
-	const char* reference;
-	const char* rootName;
-};
-
-// Indexed to match TargetGames above (and the TargetGame enum):
-// FO3, FONV, SKYRIM, FO4, SKYRIMSE, FO4VR, SKYRIMVR, FO76, OB, SF
-//
-// Mirrors the assignments the first-run setup dialog makes in
-// BodySlideApp::ShowSetup() / OutfitStudio::ShowSetup(). Fallout 76 is blank
-// because no skeleton for it ships in res/, matching that dialog's switch.
-const std::array<SkeletonDefault, 10> SkeletonDefaults = {{
-	{"res/skeleton_fo3nv.nif", "Bip01"},				// Fallout3
-	{"res/skeleton_fo3nv.nif", "Bip01"},				// FalloutNewVegas
-	{"res/skeleton_female_sk.nif", "NPC Root [Root]"},	// Skyrim
-	{"res/skeleton_fo4.nif", "Root"},					// Fallout4
-	{"res/skeleton_female_sse.nif", "NPC Root [Root]"}, // SkyrimSpecialEdition
-	{"res/skeleton_fo4.nif", "Root"},					// Fallout4VR
-	{"res/skeleton_female_sse.nif", "NPC Root [Root]"}, // SkyrimVR
-	{"", ""},											// Fallout76 (none shipped)
-	{"res/skeleton_ob.nif", "Bip01"},					// Oblivion
-	{"res/skeleton_female_sf.nif", "Root"},				// Starfield
-}};
-
 // Reads a directory path from the environment, trimmed and with a trailing
 // separator. Returns false when the variable is unset or empty.
 bool GetEnvDirPath(const char* name, wxString& outPath) {
@@ -232,19 +208,6 @@ int GameUtil::FindTargetGame(const wxString& name) {
 	return -1;
 }
 
-bool GameUtil::GetDefaultSkeleton(int targ, std::string& outReference, std::string& outRootName) {
-	if (targ < 0 || targ >= static_cast<int>(SkeletonDefaults.size()))
-		return false;
-
-	const SkeletonDefault& def = SkeletonDefaults[targ];
-	if (def.reference[0] == '\0')
-		return false;
-
-	outReference = def.reference;
-	outRootName = def.rootName;
-	return true;
-}
-
 void GameUtil::ApplyEnvironmentOverrides() {
 	// Read before anything is overwritten, so we can tell an actual game change
 	// from a launch that merely restates the game already configured.
@@ -277,13 +240,11 @@ void GameUtil::ApplyEnvironmentOverrides() {
 			//
 			// Only fill it in when the game actually changed or nothing is set, so
 			// that a skeleton the user picked by hand for this same game survives.
-			std::string skeletonRef;
-			std::string skeletonRoot;
-			if ((targetGame != previousGame || Config["Anim/DefaultSkeletonReference"].empty())
-				&& GameUtil::GetDefaultSkeleton(targetGame, skeletonRef, skeletonRoot)) {
-				Config.SetValue("Anim/DefaultSkeletonReference", skeletonRef);
-				Config.SetValue("Anim/SkeletonRootName", skeletonRoot);
-				wxLogMessage("Default skeleton set to %s (root '%s').", skeletonRef, skeletonRoot);
+			if (targetGame != previousGame || Config["Anim/DefaultSkeletonReference"].empty()) {
+				const auto skeleton = GameUtil::GetDefaultSkeleton(targetGame);
+				Config.SetValue("Anim/DefaultSkeletonReference", skeleton.file);
+				Config.SetValue("Anim/SkeletonRootName", skeleton.rootName);
+				wxLogMessage("Default skeleton set to %s (root '%s').", skeleton.file, skeleton.rootName);
 			}
 		}
 		else {
@@ -393,5 +354,59 @@ void GameUtil::GetArchiveFiles(std::vector<std::string>& outList) {
 		f = f.AfterLast('/').AfterLast('\\');
 		if (fsearch.find(f.Lower()) == fsearch.end())
 			outList.push_back((dataDir + f).ToUTF8().data());
+	}
+
+	// Extra data folders have no plugin load order, so all of their archives load
+	for (auto& folder : GetExtraDataFolders(targ)) {
+		if (!wxDirExists(wxString::FromUTF8(folder)))
+			continue;
+
+		wxArrayString extraFiles;
+		FileSearchUtil::GetFilesByExtension(wxString::FromUTF8(folder), extraFiles, "ba2", wxDIR_FILES);
+		FileSearchUtil::GetFilesByExtension(wxString::FromUTF8(folder), extraFiles, "bsa", wxDIR_FILES);
+		for (auto& f : extraFiles)
+			outList.push_back(f.ToUTF8().data());
+	}
+}
+
+std::vector<std::string> GameUtil::GetExtraDataFolders(int targ) {
+	std::vector<std::string> folders;
+	wxStringTokenizer tokenizer(Config["ExtraDataFolders/" + TargetGames[targ]], ";");
+	while (tokenizer.HasMoreTokens()) {
+		wxString folder = tokenizer.GetNextToken().Trim(false).Trim();
+		if (folder.empty())
+			continue;
+		if (!folder.EndsWith("/") && !folder.EndsWith("\\"))
+			folder += wxFileName::GetPathSeparator();
+		folders.push_back(folder.ToUTF8().data());
+	}
+	return folders;
+}
+
+void GameUtil::SetExtraDataFolders(int targ, const std::vector<std::string>& folders) {
+	std::string value;
+	for (auto& folder : folders) {
+		if (folder.empty())
+			continue;
+		if (!value.empty())
+			value += ";";
+		value += folder;
+	}
+	Config.SetValue("ExtraDataFolders/" + TargetGames[targ].ToStdString(), value);
+}
+
+GameUtil::DefaultSkeleton GameUtil::GetDefaultSkeleton(int targ) {
+	switch (targ) {
+		case OB: return {"res/skeleton_ob.nif", "Bip01"};
+		case FO3:
+		case FONV: return {"res/skeleton_fo3nv.nif", "Bip01"};
+		case SKYRIM: return {"res/skeleton_female_sk.nif", "NPC Root [Root]"};
+		case SKYRIMSE:
+		case SKYRIMVR: return {"res/skeleton_female_sse.nif", "NPC Root [Root]"};
+		case SF: return {"res/skeleton_female_sf.nif", "Root"};
+		case FO4:
+		case FO4VR:
+		case FO76:
+		default: return {"res/skeleton_fo4.nif", "Root"};
 	}
 }

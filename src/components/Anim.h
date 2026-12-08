@@ -5,18 +5,21 @@ See the included LICENSE file
 
 #pragma once
 
-#include "../utils/ConfigurationManager.h"
+#include "utils/ConfigurationManager.h"
 #include "NifFile.hpp"
 #include "StarfieldSpace.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+class AnimSkeleton;
 
 struct VertexBoneWeights {
 	std::vector<uint8_t> boneIds;
@@ -57,7 +60,8 @@ public:
 
 	int refCount = 0; // reference count of this bone
 
-	AnimBone& LoadFromNif(nifly::NifFile* skeletonNif, uint32_t srcBlock, AnimBone* parent = nullptr);
+	// Loads the bone and its children from a skeleton NIF into the skeleton
+	AnimBone& LoadFromNif(AnimSkeleton& skeleton, nifly::NifFile* skeletonNif, uint32_t srcBlock, AnimBone* parent = nullptr);
 	// AddToNif adds this bone to the given nif, as well as its parent
 	// if missing, recursively.  The new bone's NiNode is returned.
 	nifly::NiNode* AddToNif(nifly::NifFile* nif) const;
@@ -101,7 +105,8 @@ public:
 	std::unordered_map<std::string, int> boneNames;
 	nifly::MatTransform xformGlobalToSkin;
 
-	void LoadFromNif(nifly::NifFile* loadFromFile, nifly::NiShape* shape);
+	// The skeleton gives the global transform of the skin when the shape has none
+	void LoadFromNif(nifly::NifFile* loadFromFile, nifly::NiShape* shape, AnimSkeleton& skeleton);
 
 	void RemoveBone(const std::string& boneName) {
 		auto bone = boneNames.find(boneName);
@@ -152,7 +157,15 @@ private:
 	std::optional<nifly::MatTransform> BindFromShape(const std::string& sourceShape, const std::string& targetShape, const std::string& boneName) const;
 	std::optional<nifly::MatTransform> FindBindOnOtherShape(const std::string& targetShape, const std::string& boneName) const;
 
+	AnimSkeleton* skeleton = nullptr;
+
 public:
+	// The shapes are bound to the bones of the skeleton, which has to outlive the AnimInfo
+	explicit AnimInfo(AnimSkeleton& inSkeleton)
+		: skeleton(&inSkeleton) {}
+
+	AnimSkeleton& GetSkeleton() const { return *skeleton; }
+
 	std::map<std::string, std::vector<std::string>> shapeBones;
 	std::unordered_map<std::string, AnimSkin> shapeSkinning; // Shape to skin association.
 
@@ -177,6 +190,8 @@ public:
 	bool LoadFromNif(nifly::NifFile* nif);
 	bool LoadFromNif(nifly::NifFile* nif, nifly::NiShape* shape, bool newRefNif = true);
 	bool CloneShape(nifly::NifFile* nif, nifly::NiShape* shape, const std::string& newShape);
+	// Replaces the shape's bones and weights, e.g. with the ones captured before it was deleted
+	void SetShapeSkin(const std::string& shape, const std::vector<std::string>& bones, const AnimSkin& skin);
 
 	int GetShapeBoneIndex(const std::string& shapeName, const std::string& boneName) const;
 	std::unordered_map<uint16_t, float>* GetWeightsPtr(const std::string& shape, const std::string& boneName);
@@ -198,11 +213,18 @@ public:
 	void FindBonesWithInconsistentTransforms(const std::string& shape, std::unordered_map<std::string, nifly::MatTransform>& badStandard, std::unordered_map<std::string, nifly::MatTransform>& badCustom);
 	void RecalcCustomBoneXFormsFromSkin(const std::string& shape, const std::string& boneName);
 	bool CalcShapeSkinBounds(const std::string& shapeName, const int& boneIndex);
+	// Most bones any vertex of the shape is weighted to. Weights too small to survive the 16 bits of a Starfield mesh
+	// don't count.
+	uint8_t GetMostBonesPerVertex(const std::string& shapeName) const;
 	void CleanupBones();
 	void WriteNodesToNif(nifly::NifFile* nif, const std::string& shapeException = "");
 	// Returns false if a skinned bone is missing from the reference skeleton.
 	// Starfield BSGeometry binds bones by name, so only its bones without a known bind count as missing.
-	bool WriteToNif(nifly::NifFile* nif, const std::string& shapeException = "");
+	// A Starfield BSGeometry is saved with the bones per vertex lockedBonesPerVertex gives for it, or, without one or
+	// when it gives 0, the most any of its vertices needs, up to 8.
+	bool WriteToNif(nifly::NifFile* nif,
+					const std::string& shapeException = "",
+					const std::function<uint8_t(const std::string&)>& lockedBonesPerVertex = {});
 
 	void RenameShape(const std::string& shapeName, const std::string& newShapeName);
 
@@ -222,19 +244,18 @@ class AnimSkeleton {
 	int unknownCount = 0;
 	bool allowCustomTransforms = true;
 
-	AnimSkeleton() {}
-
 public:
-	static AnimSkeleton& getInstance() {
-		static AnimSkeleton instance;
-		return instance;
-	}
+	AnimSkeleton() = default;
+	// Bones point at their parents and children in the skeleton
+	AnimSkeleton(const AnimSkeleton&) = delete;
+	AnimSkeleton& operator=(const AnimSkeleton&) = delete;
 
 	nifly::NifFile refSkeletonNif;
 
 	void Clear();
 
-	int LoadFromNif(const std::string& fileName);
+	// Loads the reference skeleton. On failure returns non-zero and, if given, sets errorMessage to a translated message for the user.
+	int LoadFromNif(const std::string& fileName, wxString* errorMessage = nullptr);
 	AnimBone& AddStandardBone(const std::string& boneName);
 	AnimBone& AddCustomBone(const std::string& boneName);
 	std::string GenerateBoneName();
@@ -254,10 +275,18 @@ public:
 	void DisableCustomTransforms();
 };
 
+// Reflects a bone-to-global transform across the YZ plane (x -> -x). The
+// rotation stays proper: the bone's Y and Z axes are mirrored and its X axis
+// is flipped, so the mirrored bone is the left/right counterpart.
+nifly::MatTransform MirrorTransformX(const nifly::MatTransform& xform);
+
+// Orders bones so that every bone comes after its ancestors among them.
+std::vector<AnimBone*> SortBonesParentsFirst(std::vector<AnimBone*> bones);
+
 // Loads the skeleton configured as "Anim/DefaultSkeletonReference" into the
-// AnimSkeleton singleton, resolving a relative path against the application
-// directory. Returns 0 on success.
-int LoadDefaultSkeletonReference();
+// skeleton, resolving a relative path against the application directory.
+// Returns 0 on success.
+int LoadDefaultSkeletonReference(AnimSkeleton& skeleton, wxString* errorMessage = nullptr);
 
 // Bone name -> replacement pose-to-global transform, e.g. produced by the
 // physics preview simulation.
@@ -266,5 +295,12 @@ using AnimPoseOverrideMap = std::unordered_map<std::string, nifly::MatTransform>
 // Applies CPU linear-blend skinning with the current pose to the given
 // shape-space vertices of the shape. Bones present in poseOverrides use the
 // override transform instead of their AnimBone::xformPoseToGlobal.
-void ApplySkinningToVerts(
-	AnimInfo& anim, nifly::NiShape* shape, bool isSF, const AnimPoseOverrideMap* poseOverrides, std::vector<nifly::Vector3>& verts);
+// outRotations, if given, gets the weight-blended bone rotation of each vertex
+// in shape space, for turning model space normals along with the pose. Being
+// blended, they aren't proper rotations.
+void ApplySkinningToVerts(AnimInfo& anim,
+						  nifly::NiShape* shape,
+						  bool isSF,
+						  const AnimPoseOverrideMap* poseOverrides,
+						  std::vector<nifly::Vector3>& verts,
+						  std::vector<nifly::Matrix3>* outRotations = nullptr);

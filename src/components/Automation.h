@@ -5,7 +5,7 @@ See the included LICENSE file
 
 #pragma once
 
-#include "../utils/StringStuff.h"
+#include "utils/StringStuff.h"
 
 #include <cstddef>
 #include <map>
@@ -29,6 +29,8 @@ enum class AutomationStepType {
 	TransferWeights,
 	DeleteBones,
 	EditBone,
+	DuplicateBones,
+	MirrorBones,
 	SetBoneTransform,
 	RemoveSkinning,
 	ExportFile,
@@ -36,6 +38,7 @@ enum class AutomationStepType {
 	SaveProject,
 	ImportFile,
 	ImportSliderData,
+	ImportFromGame,
 	AddProject,
 	ClearProject,
 	ClearReference,
@@ -61,6 +64,7 @@ enum class AutomationStepType {
 	ResetTransforms,
 	SeparateVertices,
 	SymmetrizeVertices,
+	SmoothVertices,
 	TransformShape,
 	SetGeometryProperties,
 	SetExtraData,
@@ -70,6 +74,7 @@ enum class AutomationStepType {
 	ConformSliders,
 	DeleteSlider,
 	NegateSlider,
+	RigidifySlider,
 	NewCombinedSlider,
 	NewZapSlider,
 	SetSliderValues,
@@ -81,16 +86,19 @@ enum class AutomationStepType {
 	InvertMask,
 	LoadMask,
 	MaskAsymmetric,
+	MaskBox,
+	MaskCovered,
 	MaskBoneWeighted,
 	MaskSliderAffected,
 	MaskWeighted,
 	SaveMask,
+	SmoothMask,
 	RemoveUnusedNodes,
 	SetVariable,
 	LogMessage
 };
 
-constexpr int AutomationStepTypeCount = 65;
+constexpr int AutomationStepTypeCount = 73;
 static_assert(static_cast<int>(AutomationStepType::LogMessage) + 1 == AutomationStepTypeCount,
 	"AutomationStepTypeCount must match the number of enum values");
 
@@ -162,6 +170,7 @@ struct AutomationStep {
 	AutomationStepType type = AutomationStepType::LoadReference;
 	std::vector<std::string> targetMeshes;
 	bool targetRegex = false;
+	bool targetReference = false; // Regex patterns can match the reference shape too
 
 	// LoadReference / AddProject params
 	std::string refSourceFile;
@@ -171,6 +180,7 @@ struct AutomationStep {
 	bool refMergeSliders = true;
 	bool refMergeZaps = true;
 	bool refAppendNewSliders = true;
+	bool refLoadAddOns = false; // LoadReference: also load the sliders of the reference's installed add-ons
 
 	// SetSliderValues params
 	std::vector<std::string> setSliderNames;
@@ -195,6 +205,7 @@ struct AutomationStep {
 	float weightProximityRadius = 10.0f;
 	int weightMaxResults = 10;
 	std::vector<std::string> weightBoneList;
+	bool weightNormalize = false; // Make the weights of each vertex add up to 1 afterwards
 
 	// ImportSliderData params
 	std::string sliderDataFile;
@@ -207,6 +218,14 @@ struct AutomationStep {
 	bool importFromFolder = false;
 	bool importBeforeBatch = false;
 	bool importTriSliders = true;
+
+	// ImportFromGame params
+	std::string gameImportFile; // NIF, or slider set file of another BodySlide folder
+	std::string gameImportSet;
+	std::vector<std::string> gameImportDataFolders;
+	std::vector<std::string> gameImportShapes;
+	std::vector<std::string> gameImportSkipShapes;
+	std::string gameImportSliders = "local";
 
 	// TransformShape params
 	float moveX = 0.0f, moveY = 0.0f, moveZ = 0.0f;
@@ -252,12 +271,24 @@ struct AutomationStep {
 	float editBoneTransX = 0.0f, editBoneTransY = 0.0f, editBoneTransZ = 0.0f;
 	float editBoneRotX = 0.0f, editBoneRotY = 0.0f, editBoneRotZ = 0.0f;
 
+	// DuplicateBones params
+	std::vector<std::string> dupBoneNames;
+	std::string dupBoneFind;
+	std::string dupBoneReplace;
+	std::string dupBoneSuffix; // Empty for none if replacing gives free names, otherwise the lowest free ".N"
+	bool dupBoneMirror = false;
+	std::string dupBoneParent; // Empty to keep the originals' parents
+
+	// MirrorBones params
+	std::vector<std::string> mirrorBoneNames;
+
 	// ApplyPose params
 	std::string poseName;
 
 	// RenameShape params
 	std::string renameOldName;
 	std::string renameNewName;
+	bool renameSkipIfMissing = false; // Continue without renaming if the shape doesn't exist
 
 	// DeleteSlider params
 	std::vector<std::string> deleteSliderNames;
@@ -266,6 +297,7 @@ struct AutomationStep {
 	// SetReferenceShape params
 	std::string setRefShapeName;
 	bool setRefUnset = false;
+	bool setRefSkipIfMissing = false; // Keep the current reference if the shape doesn't exist
 
 	// SaveProject params
 	std::string saveName;
@@ -301,6 +333,7 @@ struct AutomationStep {
 	// ExportFile params
 	std::string exportFilePath;
 	bool exportWithRef = true;
+	bool exportHeadTri = false;         // TRI: head morphs of the one target shape instead of the body morphs
 	bool exportUseOriginalPath = false; // Use original file path from batch mode
 	std::string exportPrefix;
 	std::string exportSuffix;
@@ -368,6 +401,7 @@ struct AutomationStep {
 	std::string mergeSourceShape;
 	std::string mergeTargetShape;
 	bool mergeDeleteSource = false;
+	bool mergeSkipIfMissing = false; // Continue without merging if either shape doesn't exist
 
 	// SymmetrizeVertices / MaskAsymmetric params
 	bool asymDoPositions = true;
@@ -383,9 +417,40 @@ struct AutomationStep {
 	// NegateSlider params
 	std::vector<std::string> negateSliderNames;
 
+	// RigidifySlider params
+	std::vector<std::string> rigidifySliderNames; // Empty = every morph slider with data on the target shapes
+	int rigidifyMode = 0;						  // 0 = parts move and turn, 1 = and scale evenly, 2 = all unmasked vertices of a shape as one part
+	float rigidifyClearance = -1.0f;			  // < 0 = parts may sink into the reference
+	int rigidifyMaxPartVertices = 0;			  // Bigger parts keep bending, 0 = no limit
+	float rigidifyMaxPartLength = 0.0f;			  // Longer parts keep bending, 0 = no limit
+
 	// ClearSliderData params
 	std::vector<std::string> clearSliderNames; // Empty = every slider of the project
 	bool clearSliderUseMask = true;
+
+	// SmoothVertices params
+	int smoothIterations = 10;
+	float smoothStrength = 0.1f;
+	std::vector<std::string> smoothFollowShapes; // Shapes that move with the smoothed ones (trim lying on them)
+	float smoothFollowRadius = 1.5f;
+	bool smoothKeepBorders = true; // Open mesh edges stay in place
+
+	// MaskBox params
+	float maskBoxMinX = -100000.0f;
+	float maskBoxMinY = -100000.0f;
+	float maskBoxMinZ = -100000.0f;
+	float maskBoxMaxX = 100000.0f;
+	float maskBoxMaxY = 100000.0f;
+	float maskBoxMaxZ = 100000.0f;
+	bool maskBoxKeepOthers = false;
+
+	// MaskCovered params
+	std::vector<std::string> maskCoverShapes; // Empty = every outfit shape that isn't a target
+	float maskCoverOutside = 2.0f;			  // How far in front of a vertex the covering surface may be
+	float maskCoverInside = 1.0f;			  // How far behind it, where the surface sinks in
+
+	// SmoothMask params
+	int maskSmoothCount = 1;
 
 	// GrowShrinkMask params
 	int maskGrowShrinkMode = 0;  // 0 = grow, 1 = shrink

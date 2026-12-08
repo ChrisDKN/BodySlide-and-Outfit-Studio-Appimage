@@ -150,6 +150,26 @@
 							<hidden>1</hidden>
 						</object>
 					</object>
+					<object class="sizeritem">
+						<option>0</option>
+						<flag>wxALL|wxALIGN_CENTER</flag>
+						<border>5</border>
+						<object class="wxStaticText" name="lbToggleValue">
+							<label>Value when ticked</label>
+							<wrap>-1</wrap>
+							<hidden>1</hidden>
+						</object>
+					</object>
+					<object class="sizeritem">
+						<option>1</option>
+						<flag>wxALL</flag>
+						<border>5</border>
+						<object class="wxTextCtrl" name="edToggleValue">
+							<value translate="0">100</value>
+							<tooltip>Percent that BodySlide applies the slider at while the toggle is ticked.</tooltip>
+							<hidden>1</hidden>
+						</object>
+					</object>
 				</object>
 			</object>
 			<object class="sizeritem">
@@ -201,6 +221,26 @@
 									<checked>0</checked>
 								</object>
 							</object>
+							<object class="sizeritem">
+								<option>1</option>
+								<flag>wxALL</flag>
+								<border>5</border>
+								<object class="wxCheckBox" name="chkToggle">
+									<label>Toggle</label>
+									<tooltip>BodySlide shows the slider as a check box. Ticking it applies the slider at the value when ticked and sets the chosen sliders.</tooltip>
+									<checked>0</checked>
+								</object>
+							</object>
+							<object class="sizeritem">
+								<option>1</option>
+								<flag>wxALL</flag>
+								<border>5</border>
+								<object class="wxCheckBox" name="chkNoAutoConform">
+									<label>No Auto-Conform</label>
+									<tooltip>BodySlide doesn't conform this add-on slider to outfits of the body. It still works on the body and its variants, and on the body's shapes in outfits, while other shapes of outfits don't move.</tooltip>
+									<checked>0</checked>
+								</object>
+							</object>
 						</object>
 					</object>
 					<object class="sizeritem">
@@ -220,6 +260,25 @@
 						<object class="wxCheckListBox" name="zapToggleList">
 							<style>wxLB_HSCROLL|wxLB_NEEDED_SB</style>
 							<enabled>0</enabled>
+						</object>
+					</object>
+					<object class="sizeritem">
+						<option>0</option>
+						<flag>wxALL|wxEXPAND</flag>
+						<border>5</border>
+						<object class="wxStaticText" name="toggleSliderLabel">
+							<label>Sliders the toggle sets while ticked (zaps are zapped at any value above 0):</label>
+							<wrap>-1</wrap>
+							<hidden>1</hidden>
+						</object>
+					</object>
+					<object class="sizeritem">
+						<option>1</option>
+						<flag>wxALL|wxEXPAND</flag>
+						<border>5</border>
+						<minsize>-1,120</minsize>
+						<object class="wxGrid" name="toggleSliderGrid">
+							<hidden>1</hidden>
 						</object>
 					</object>
 				</object>
@@ -271,6 +330,17 @@
 								<object class="wxButton" name="btnSliderDataFolders">
 									<label>Edit Folders...</label>
 									<enabled>0</enabled>
+								</object>
+							</object>
+							<object class="sizeritem">
+								<option>0</option>
+								<flag>wxRIGHT</flag>
+								<border>5</border>
+								<object class="wxButton" name="btnSliderDataRevert">
+									<label>Revert to Base</label>
+									<tooltip>Replaces this project's slider data with the base project's again.</tooltip>
+									<enabled>0</enabled>
+									<hidden>1</hidden>
 								</object>
 							</object>
 						</object>

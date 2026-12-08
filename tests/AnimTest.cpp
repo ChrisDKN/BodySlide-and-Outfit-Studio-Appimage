@@ -1,9 +1,12 @@
-#include "../src/components/Anim.h"
-#include "../src/components/UndoState.h"
+#include "components/Anim.h"
+#include "components/Mesh.h"
+#include "components/UndoState.h"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <sstream>
@@ -11,7 +14,7 @@
 using namespace nifly;
 
 TEST_CASE("Starfield export writes weights independently of the editing skeleton", "[anim][export][starfield]") {
-	AnimSkeleton::getInstance().Clear();
+	AnimSkeleton skeleton;
 	NifFile nif;
 	nif.Create(NiVersion::getSF());
 	auto shapeBlock = std::make_unique<BSGeometry>();
@@ -44,7 +47,7 @@ TEST_CASE("Starfield export writes weights independently of the editing skeleton
 	skin->boneRefs.AddBlockRef(NIF_NPOS);
 	shape->SkinInstanceRef()->index = nif.GetHeader().AddBlock(std::move(skin));
 
-	AnimInfo anim;
+	AnimInfo anim(skeleton);
 	REQUIRE(anim.LoadFromNif(&nif));
 	NifFile output(nif);
 	auto outputShape = output.FindBlockByName<BSGeometry>("Cloth");
@@ -128,10 +131,191 @@ TEST_CASE("Starfield export writes weights independently of the editing skeleton
 			CHECK(transform.translation.z == 9.0f);
 		}
 	}
-	AnimSkeleton::getInstance().Clear();
+}
+
+TEST_CASE("Starfield export saves the bones per vertex the shape needs or is locked to", "[anim][export][starfield]") {
+	AnimSkeleton skeleton;
+	NifFile nif;
+	nif.Create(NiVersion::getSF());
+	auto shapeBlock = std::make_unique<BSGeometry>();
+	auto shape = shapeBlock.get();
+	shape->name.get() = "Cloth";
+	shape->SetInternalGeomData(true);
+	auto mesh = shape->AddMesh();
+	mesh->meshData.version = 2;
+	mesh->meshData.scale = 1.0f;
+	mesh->meshData.nVertices = 3;
+	mesh->meshData.vertices = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+	mesh->meshData.nWeightsPerVert = 2;
+	mesh->meshData.skinWeights = {{{0, 65535}, {0, 0}}, {{1, 65535}, {0, 0}}, {{1, 65535}, {0, 0}}};
+	nif.GetRootNode()->childRefs.AddBlockRef(nif.GetHeader().AddBlock(std::move(shapeBlock)));
+
+	std::vector<std::string> names;
+	for (int i = 0; i < 9; i++)
+		names.push_back("Cloth_" + std::to_string(i));
+	auto attach = std::make_unique<SkinAttach>();
+	attach->bones.resize(names.size());
+	for (size_t i = 0; i < names.size(); ++i)
+		attach->bones[i].get() = names[i];
+	nif.AssignExtraData(shape, std::move(attach));
+	auto data = std::make_unique<BSSkinBoneData>();
+	data->nBones = static_cast<uint32_t>(names.size());
+	data->boneXforms.resize(names.size());
+	auto skin = std::make_unique<BSSkinInstance>();
+	skin->dataRef.index = nif.GetHeader().AddBlock(std::move(data));
+	skin->targetRef.index = nif.GetBlockID(nif.GetRootNode());
+	for (size_t i = 0; i < names.size(); ++i)
+		skin->boneRefs.AddBlockRef(NIF_NPOS);
+	shape->SkinInstanceRef()->index = nif.GetHeader().AddBlock(std::move(skin));
+
+	AnimInfo anim(skeleton);
+	REQUIRE(anim.LoadFromNif(&nif));
+	REQUIRE(anim.GetMostBonesPerVertex("Cloth") == 1);
+
+	// Vertex 0 is weighted to six bones, the strongest first
+	const float vertexWeights[] = {0.3f, 0.25f, 0.2f, 0.12f, 0.08f, 0.05f};
+	for (int i = 0; i < 6; i++) {
+		std::unordered_map<uint16_t, float> weights;
+		anim.GetWeights("Cloth", names[i], weights);
+		weights[0] = vertexWeights[i];
+		anim.SetWeights("Cloth", names[i], weights);
+	}
+	REQUIRE(anim.GetMostBonesPerVertex("Cloth") == 6);
+
+	NifFile output(nif);
+	auto outputShape = output.FindBlockByName<BSGeometry>("Cloth");
+	REQUIRE(outputShape);
+	auto outputData = dynamic_cast<BSGeometryMeshData*>(outputShape->GetGeomData());
+	REQUIRE(outputData);
+
+	SECTION("Without a lock, the most any vertex needs") {
+		// Weights that round to 0 in the mesh don't count
+		std::unordered_map<uint16_t, float> weights{{0, 0.000001f}};
+		anim.SetWeights("Cloth", names[6], weights);
+		REQUIRE(anim.GetMostBonesPerVertex("Cloth") == 6);
+
+		REQUIRE(anim.WriteToNif(&output));
+		REQUIRE(output.GetShapeBonesPerVertex(outputShape) == 6);
+
+		std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+		REQUIRE(output.Save(stream) == 0);
+		NifFile reloaded;
+		REQUIRE(reloaded.Load(stream) == 0);
+		auto reloadedShape = reloaded.FindBlockByName<BSGeometry>("Cloth");
+		REQUIRE(reloadedShape);
+		REQUIRE(reloaded.GetShapeBonesPerVertex(reloadedShape) == 6);
+		std::unordered_map<uint16_t, float> reloadedWeights;
+		reloaded.GetShapeBoneWeights(reloadedShape, 5, reloadedWeights);
+		REQUIRE(reloadedWeights.count(0) == 1);
+		CHECK(std::abs(reloadedWeights[0] - 0.05f) < 0.001f);
+	}
+
+	SECTION("All 8 bones of a vertex are kept") {
+		for (int i = 6; i < 9; i++) {
+			std::unordered_map<uint16_t, float> weights{{0, 0.05f}};
+			anim.SetWeights("Cloth", names[i], weights);
+		}
+		REQUIRE(anim.GetMostBonesPerVertex("Cloth") == 9);
+
+		REQUIRE(anim.WriteToNif(&output));
+		REQUIRE(output.GetShapeBonesPerVertex(outputShape) == 8);
+		const auto& vw = outputData->skinWeights[0];
+		REQUIRE(vw.size() == 8);
+		CHECK(vw[7].weight > 0);
+	}
+
+	SECTION("A lock below the need keeps the strongest bones") {
+		REQUIRE(anim.WriteToNif(&output, "", [](const std::string& shapeName) { return shapeName == "Cloth" ? uint8_t(4) : uint8_t(0); }));
+		REQUIRE(output.GetShapeBonesPerVertex(outputShape) == 4);
+		const auto& vw = outputData->skinWeights[0];
+		REQUIRE(vw.size() == 4);
+		uint32_t sum = 0;
+		for (size_t i = 0; i < vw.size(); i++) {
+			CHECK(vw[i].boneIndex == i);
+			sum += vw[i].weight;
+		}
+		CHECK(sum >= 65533);
+		CHECK(sum <= 65537);
+		CHECK(vw[0].weight == static_cast<uint16_t>(std::lround(0.3f / 0.87f * 65535.0f)));
+	}
+
+	SECTION("A lock above the need adds empty slots") {
+		REQUIRE(anim.WriteToNif(&output, "", [](const std::string&) { return uint8_t(8); }));
+		REQUIRE(output.GetShapeBonesPerVertex(outputShape) == 8);
+		REQUIRE(outputData->skinWeights[1].size() == 8);
+		CHECK(outputData->skinWeights[1][0].boneIndex == 1);
+		CHECK(outputData->skinWeights[1][1].weight == 0);
+	}
+}
+
+TEST_CASE("Starfield import keeps SkinAttach bones when a node shares a bone's name", "[anim][import][starfield]") {
+	AnimSkeleton skeleton;
+	NifFile source;
+	source.Create(NiVersion::getSF());
+	// Physics helper node that has the same name as the first skin bone
+	source.AddNode("Cloth_A", MatTransform());
+	auto shapeBlock = std::make_unique<BSGeometry>();
+	auto shape = shapeBlock.get();
+	shape->name.get() = "Cloth";
+	shape->SetInternalGeomData(true);
+	auto mesh = shape->AddMesh();
+	mesh->meshData.version = 2;
+	mesh->meshData.scale = 1.0f;
+	mesh->meshData.nVertices = 3;
+	mesh->meshData.vertices = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+	mesh->meshData.nWeightsPerVert = 1;
+	mesh->meshData.skinWeights = {{{0, 65535}}, {{1, 65535}}, {{2, 65535}}};
+	source.GetRootNode()->childRefs.AddBlockRef(source.GetHeader().AddBlock(std::move(shapeBlock)));
+
+	const std::vector<std::string> names{"Cloth_A", "Cloth_B", "Cloth_C"};
+	auto attach = std::make_unique<SkinAttach>();
+	attach->bones.resize(3);
+	for (uint32_t i = 0; i < names.size(); ++i)
+		attach->bones[i].get() = names[i];
+	source.AssignExtraData(shape, std::move(attach));
+	auto data = std::make_unique<BSSkinBoneData>();
+	data->nBones = 3;
+	data->boneXforms.resize(3);
+	auto skin = std::make_unique<BSSkinInstance>();
+	skin->dataRef.index = source.GetHeader().AddBlock(std::move(data));
+	skin->targetRef.index = source.GetBlockID(source.GetRootNode());
+	for (size_t i = 0; i < names.size(); ++i)
+		skin->boneRefs.AddBlockRef(NIF_NPOS);
+	shape->SkinInstanceRef()->index = source.GetHeader().AddBlock(std::move(skin));
+
+	NifFile work;
+	work.Create(NiVersion::getSF());
+	auto cloned = work.CloneShape(shape, "Cloth", &source);
+	REQUIRE(cloned);
+
+	std::vector<std::string> clonedNames;
+	work.GetShapeBoneList(cloned, clonedNames);
+	CHECK(clonedNames == names);
+	auto clonedSkin = work.GetHeader().GetBlock<BSSkinInstance>(cloned->SkinInstanceRef());
+	REQUIRE(clonedSkin);
+	CHECK(clonedSkin->boneRefs.GetSize() == names.size());
+	for (const auto& boneRef : clonedSkin->boneRefs)
+		CHECK(boneRef.IsEmpty());
+
+	// A ref to the same-named node, as written by older versions, must not hide the other bones
+	auto node = work.FindBlockByName<NiNode>("Cloth_A");
+	REQUIRE(node);
+	clonedSkin->boneRefs.SetBlockRef(0, work.GetBlockID(node));
+	work.GetShapeBoneList(cloned, clonedNames);
+	CHECK(clonedNames == names);
+
+	AnimInfo anim(skeleton);
+	REQUIRE(anim.LoadFromNif(&work, cloned, true));
+	for (uint16_t i = 0; i < names.size(); ++i) {
+		INFO(names[i]);
+		std::unordered_map<uint16_t, float> weights;
+		anim.GetWeights("Cloth", names[i], weights);
+		CHECK(weights == std::unordered_map<uint16_t, float>{{i, 1.0f}});
+	}
 }
 
 TEST_CASE("Non-Starfield export still warns about missing skeleton bones", "[anim][export]") {
+	AnimSkeleton skeleton;
 	NifFile nif;
 	nif.Create(NiVersion::getFO4());
 	const std::vector<Vector3> verts{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
@@ -141,10 +325,238 @@ TEST_CASE("Non-Starfield export still warns about missing skeleton bones", "[ani
 	auto bone = nif.AddNode("Cloth_A", MatTransform());
 	std::vector<int> ids{static_cast<int>(nif.GetBlockID(bone))};
 	nif.SetShapeBoneIDList(shape, ids);
-	AnimInfo anim;
+	AnimInfo anim(skeleton);
 	REQUIRE(anim.LoadFromNif(&nif));
-	AnimSkeleton::getInstance().Clear();
+	skeleton.Clear();
 	REQUIRE_FALSE(anim.WriteToNif(&nif));
+}
+
+TEST_CASE("Cloned shapes keep their weights after bones changed since loading", "[anim][clone]") {
+	AnimSkeleton skeleton;
+	const std::vector<std::string> bones{"Pauldron", "Pelvis", "Thigh"};
+	for (auto& bn : bones)
+		skeleton.AddStandardBone(bn).boneName = bn;
+	skeleton.AddStandardBone("Calf").boneName = "Calf";
+
+	// NiTriShape with NiSkinData, BSTriShape with vertex weights, and FO4's BSSkinInstance
+	const NiVersion version = GENERATE(NiVersion::getSK(), NiVersion::getSSE(), NiVersion::getFO4());
+	CAPTURE(version.GetVersionInfo());
+	NifFile nif;
+	nif.Create(version);
+	const std::vector<Vector3> verts{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+	const std::vector<Triangle> tris{{0, 1, 2}};
+	std::vector<int> ids;
+	for (auto& bn : bones)
+		ids.push_back(static_cast<int>(nif.GetBlockID(nif.AddNode(bn, MatTransform()))));
+	nif.AddNode("Calf", MatTransform());
+
+	auto armor = nif.CreateShapeFromData("Armor", &verts, &tris, nullptr);
+	nif.CreateSkinning(armor);
+	nif.SetShapeBoneIDList(armor, ids);
+	// The separated pauldrons still use their bone, so its node stays in the NIF
+	auto pauldrons = nif.CreateShapeFromData("Pauldrons", &verts, &tris, nullptr);
+	nif.CreateSkinning(pauldrons);
+	std::vector<int> pauldronIds{ids[0]};
+	nif.SetShapeBoneIDList(pauldrons, pauldronIds);
+
+	AnimInfo anim(skeleton);
+	REQUIRE(anim.LoadFromNif(&nif));
+	std::unordered_map<uint16_t, float> pelvis{{0, 1.0f}};
+	std::unordered_map<uint16_t, float> thigh{{1, 1.0f}};
+	std::unordered_map<uint16_t, float> calf{{2, 1.0f}};
+	anim.SetWeights("Armor", "Pelvis", pelvis);
+	anim.SetWeights("Armor", "Thigh", thigh);
+
+	std::vector<std::string> expectedBones;
+	SECTION("A bone left the shape") {
+		// CleanupBones after deleting vertices or saving
+		REQUIRE(anim.RemoveShapeBone("Armor", "Pauldron"));
+		expectedBones = {"Pelvis", "Thigh"};
+	}
+	SECTION("A bone was added to the shape") {
+		REQUIRE(anim.AddShapeBone("Armor", "Calf"));
+		anim.SetWeights("Armor", "Calf", calf);
+		expectedBones = {"Pauldron", "Pelvis", "Thigh", "Calf"};
+	}
+	SECTION("The NIF has none of the bones yet") {
+		// Skinning created in the editor, e.g. weights copied onto an imported mesh
+		std::vector<int> none;
+		nif.SetShapeBoneIDList(armor, none);
+		expectedBones = bones;
+	}
+
+	// Separating or duplicating the shape
+	REQUIRE(anim.CloneShape(&nif, armor, "Cuirass"));
+	REQUIRE(nif.CloneShape(armor, "Cuirass"));
+	CHECK(anim.shapeBones["Cuirass"] == expectedBones);
+
+	// Export the way the project does, and read the file back
+	NifFile output(nif);
+	anim.WriteToNif(&output);
+	for (auto& s : output.GetShapes())
+		output.UpdateSkinPartitions(s);
+	std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+	REQUIRE(output.Save(stream) == 0);
+	NifFile reloaded;
+	REQUIRE(reloaded.Load(stream) == 0);
+
+	// Both the separated shape and the one it came from
+	for (const std::string shapeName : {"Cuirass", "Armor"}) {
+		CAPTURE(shapeName);
+		auto exported = reloaded.FindBlockByName<NiShape>(shapeName);
+		REQUIRE(exported);
+		std::vector<std::string> exportedBones;
+		reloaded.GetShapeBoneList(exported, exportedBones);
+		REQUIRE(exportedBones == expectedBones);
+
+		auto exportedWeights = [&](const std::string& bone) {
+			auto it = std::find(exportedBones.begin(), exportedBones.end(), bone);
+			std::unordered_map<uint16_t, float> weights;
+			reloaded.GetShapeBoneWeights(exported, static_cast<int>(it - exportedBones.begin()), weights);
+			return weights;
+		};
+		CHECK(exportedWeights("Pelvis") == pelvis);
+		CHECK(exportedWeights("Thigh") == thigh);
+		if (std::find(expectedBones.begin(), expectedBones.end(), "Calf") != expectedBones.end())
+			CHECK(exportedWeights("Calf") == calf);
+		if (std::find(expectedBones.begin(), expectedBones.end(), "Pauldron") != expectedBones.end())
+			CHECK(exportedWeights("Pauldron").empty());
+	}
+
+}
+
+TEST_CASE("Cloned Starfield shapes keep their weights after bones changed since loading", "[anim][clone][starfield]") {
+	AnimSkeleton skeleton;
+	NifFile nif;
+	nif.Create(NiVersion::getSF());
+
+	// BSGeometry binds by the SkinAttach names, there are no bone nodes
+	const std::vector<std::string> bones{"Pauldron", "Pelvis", "Thigh"};
+	auto block = std::make_unique<BSGeometry>();
+	auto armor = block.get();
+	armor->name.get() = "Armor";
+	armor->SetInternalGeomData(true);
+	auto mesh = armor->AddMesh();
+	mesh->meshData.version = 2;
+	mesh->meshData.scale = 1.0f;
+	mesh->meshData.nVertices = 3;
+	mesh->meshData.vertices = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+	mesh->meshData.nWeightsPerVert = 1;
+	mesh->meshData.skinWeights = {{{0, 65535}}, {{0, 65535}}, {{0, 65535}}};
+	nif.GetRootNode()->childRefs.AddBlockRef(nif.GetHeader().AddBlock(std::move(block)));
+
+	auto attach = std::make_unique<SkinAttach>();
+	attach->bones.resize(bones.size());
+	for (size_t i = 0; i < bones.size(); ++i)
+		attach->bones[i].get() = bones[i];
+	nif.AssignExtraData(armor, std::move(attach));
+	auto data = std::make_unique<BSSkinBoneData>();
+	data->nBones = static_cast<uint32_t>(bones.size());
+	data->boneXforms.resize(bones.size());
+	auto skin = std::make_unique<BSSkinInstance>();
+	skin->dataRef.index = nif.GetHeader().AddBlock(std::move(data));
+	skin->targetRef.index = nif.GetBlockID(nif.GetRootNode());
+	for (size_t i = 0; i < bones.size(); ++i)
+		skin->boneRefs.AddBlockRef(NIF_NPOS);
+	armor->SkinInstanceRef()->index = nif.GetHeader().AddBlock(std::move(skin));
+
+	AnimInfo anim(skeleton);
+	REQUIRE(anim.LoadFromNif(&nif));
+	REQUIRE(anim.shapeBones["Armor"] == bones);
+	std::unordered_map<uint16_t, float> none;
+	std::unordered_map<uint16_t, float> pelvis{{0, 1.0f}};
+	std::unordered_map<uint16_t, float> thigh{{1, 1.0f}};
+	std::unordered_map<uint16_t, float> calf{{2, 1.0f}};
+	anim.SetWeights("Armor", "Pauldron", none);
+	anim.SetWeights("Armor", "Pelvis", pelvis);
+	anim.SetWeights("Armor", "Thigh", thigh);
+
+	std::vector<std::string> expectedBones;
+	SECTION("A bone left the shape") {
+		// Undoing a stroke that brought the bone
+		REQUIRE(anim.RemoveShapeBone("Armor", "Pauldron"));
+		expectedBones = {"Pelvis", "Thigh"};
+	}
+	SECTION("A bone was added to the shape") {
+		REQUIRE(anim.AddShapeBone("Armor", "Calf", MatTransform()));
+		anim.SetWeights("Armor", "Calf", calf);
+		expectedBones = {"Pauldron", "Pelvis", "Thigh", "Calf"};
+	}
+
+	REQUIRE(anim.CloneShape(&nif, armor, "Cuirass"));
+	REQUIRE(nif.CloneShape(armor, "Cuirass"));
+	CHECK(anim.shapeBones["Cuirass"] == expectedBones);
+
+	NifFile output(nif);
+	CHECK(anim.WriteToNif(&output));
+	std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+	REQUIRE(output.Save(stream) == 0);
+	NifFile reloaded;
+	REQUIRE(reloaded.Load(stream) == 0);
+
+	for (const std::string shapeName : {"Cuirass", "Armor"}) {
+		CAPTURE(shapeName);
+		auto exported = reloaded.FindBlockByName<BSGeometry>(shapeName);
+		REQUIRE(exported);
+		std::vector<std::string> exportedBones;
+		reloaded.GetShapeBoneList(exported, exportedBones);
+		REQUIRE(exportedBones == expectedBones);
+
+		auto exportedWeights = [&](const std::string& bone) {
+			auto it = std::find(exportedBones.begin(), exportedBones.end(), bone);
+			std::unordered_map<uint16_t, float> weights;
+			reloaded.GetShapeBoneWeights(exported, static_cast<int>(it - exportedBones.begin()), weights);
+			return weights;
+		};
+		CHECK(exportedWeights("Pelvis") == pelvis);
+		CHECK(exportedWeights("Thigh") == thigh);
+		if (std::find(expectedBones.begin(), expectedBones.end(), "Calf") != expectedBones.end())
+			CHECK(exportedWeights("Calf") == calf);
+	}
+
+}
+
+TEST_CASE("Setting a shape's skin keeps the bone references and nodes in step", "[anim][clone]") {
+	AnimSkeleton skeleton;
+	const std::vector<std::string> bones{"Pauldron", "Pelvis", "Thigh"};
+	for (auto& bn : bones)
+		skeleton.AddStandardBone(bn).boneName = bn;
+
+	const NiVersion version = GENERATE(NiVersion::getSK(), NiVersion::getSSE(), NiVersion::getFO4());
+	CAPTURE(version.GetVersionInfo());
+	NifFile nif;
+	nif.Create(version);
+	const std::vector<Vector3> verts{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+	const std::vector<Triangle> tris{{0, 1, 2}};
+	std::vector<int> ids;
+	for (auto& bn : bones)
+		ids.push_back(static_cast<int>(nif.GetBlockID(nif.AddNode(bn, MatTransform()))));
+	auto armor = nif.CreateShapeFromData("Armor", &verts, &tris, nullptr);
+	nif.CreateSkinning(armor);
+	nif.SetShapeBoneIDList(armor, ids);
+	// Another shape keeps Thigh in use
+	auto boots = nif.CreateShapeFromData("Boots", &verts, &tris, nullptr);
+	nif.CreateSkinning(boots);
+	std::vector<int> bootIds{ids[2]};
+	nif.SetShapeBoneIDList(boots, bootIds);
+
+	AnimInfo anim(skeleton);
+	REQUIRE(anim.LoadFromNif(&nif));
+
+	AnimSkin skin;
+	skin.boneNames["Pelvis"] = 0;
+	skin.boneWeights[0].weights = {{0, 1.0f}};
+	anim.SetShapeSkin("Armor", {"Pelvis"}, skin);
+
+	CHECK(anim.shapeBones["Armor"] == std::vector<std::string>{"Pelvis"});
+	CHECK(anim.GetShapeBoneIndex("Armor", "Pelvis") == 0);
+	CHECK(skeleton.GetBoneRefCount("Pauldron") == 0);
+	CHECK(skeleton.GetBoneRefCount("Pelvis") == 1);
+	CHECK(skeleton.GetBoneRefCount("Thigh") == 1);
+	CHECK_FALSE(nif.FindBlockByName<NiNode>("Pauldron"));
+	CHECK(nif.FindBlockByName<NiNode>("Pelvis"));
+	CHECK(nif.FindBlockByName<NiNode>("Thigh"));
+
 }
 
 namespace {
@@ -214,13 +626,12 @@ void AddClothTestShape(NifFile& nif, const std::string& name, const MatTransform
 } // namespace
 
 TEST_CASE("Changing Starfield skin coordinates preserves missing cloth bone binds", "[anim][starfield][cloth-copy]") {
-	auto& skeleton = AnimSkeleton::getInstance();
-	skeleton.Clear();
+	AnimSkeleton skeleton;
 	skeleton.AddStandardBone("COM").boneName = "COM";
 	NifFile nif;
 	nif.Create(NiVersion::getSF());
 	AddClothTestShape(nif, "Reference", clothSourceSpace, true);
-	AnimInfo anim;
+	AnimInfo anim(skeleton);
 	REQUIRE(anim.LoadFromNif(&nif));
 	REQUIRE_FALSE(skeleton.GetBonePtr("Cloth_A"));
 	REQUIRE_FALSE(skeleton.GetBonePtr("Cloth_B"));
@@ -232,18 +643,16 @@ TEST_CASE("Changing Starfield skin coordinates preserves missing cloth bone bind
 		const auto globalToBone = bone == std::string("COM") ? MatTransform() : bone == std::string("Cloth_A") ? clothGlobalToBoneA : clothGlobalToBoneB;
 		CHECK(actual.IsNearlyEqualTo(globalToBone.ComposeTransforms(clothTargetSpace.InverseTransform())));
 	}
-	skeleton.Clear();
 }
 
 TEST_CASE("Copied cloth binds survive deferred application without changing existing binds", "[anim][starfield][cloth-copy]") {
-	auto& skeleton = AnimSkeleton::getInstance();
-	skeleton.Clear();
+	AnimSkeleton skeleton;
 	skeleton.AddStandardBone("COM").boneName = "COM";
 	NifFile nif;
 	nif.Create(NiVersion::getSF());
 	AddClothTestShape(nif, "Reference", clothSourceSpace, true);
 	AddClothTestShape(nif, "Target", clothTargetSpace, false);
-	AnimInfo anim;
+	AnimInfo anim(skeleton);
 	REQUIRE(anim.LoadFromNif(&nif));
 	const auto expected = clothGlobalToBoneA.ComposeTransforms(clothTargetSpace.InverseTransform());
 
@@ -293,18 +702,16 @@ TEST_CASE("Copied cloth binds survive deferred application without changing exis
 		CHECK_FALSE(anim.GetMissingBoneTransformForCopy("Reference", "Target", "Cloth_A"));
 		anim.SetRefNif(&nif);
 	}
-	skeleton.Clear();
 }
 
 TEST_CASE("Starfield bones added without a bind take it from another shape", "[anim][starfield][cloth-copy]") {
-	auto& skeleton = AnimSkeleton::getInstance();
-	skeleton.Clear();
+	AnimSkeleton skeleton;
 	skeleton.AddStandardBone("COM").boneName = "COM";
 	NifFile nif;
 	nif.Create(NiVersion::getSF());
 	AddClothTestShape(nif, "Reference", clothSourceSpace, true);
 	AddClothTestShape(nif, "Target", clothTargetSpace, false);
-	AnimInfo anim;
+	AnimInfo anim(skeleton);
 	REQUIRE(anim.LoadFromNif(&nif));
 	REQUIRE(anim.WriteToNif(&nif));
 
@@ -333,7 +740,6 @@ TEST_CASE("Starfield bones added without a bind take it from another shape", "[a
 			CHECK(anim.WriteToNif(&nif));
 		}
 	}
-	skeleton.Clear();
 }
 
 // These two hidden cases are driven by Run-ClothWeightCopy.ps1. The application,
@@ -429,4 +835,89 @@ TEST_CASE("Verify cloth weight copy workflow export", "[.cloth-copy-verify]") {
 			CHECK(bounds.radius < 0.0001f);
 		}
 	}
+}
+
+TEST_CASE("Pose rotations turn model space normals in mesh coordinates", "[anim][pose]") {
+	Mesh m;
+	m.nVerts = 3;
+	m.modelSpace = true;
+
+	// 90 degrees around the NIF Z axis, a blend of that with no rotation, and a vertex without weights
+	const Matrix3 turn(0.0f, -1.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f);
+	const std::vector<Matrix3> rotations{turn, (turn + Matrix3()) * 0.5f, Matrix3()};
+	m.SetPoseRotations(rotations);
+	REQUIRE(m.poseRotations);
+
+	auto turnInMesh = [&](int vertex, const Vector3& nifDir) {
+		const glm::vec4& r = m.poseRotations[vertex];
+		const glm::quat q(r.w, r.x, r.y, r.z);
+		const Vector3 meshDir = Mesh::TransformDirNifToMesh(nifDir);
+		const glm::vec3 turned = q * glm::vec3(meshDir.x, meshDir.y, meshDir.z);
+		return Vector3(turned.x, turned.y, turned.z);
+	};
+
+	for (const Vector3& dir : {Vector3(1.0f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f), Vector3(0.0f, 0.0f, 1.0f)}) {
+		CHECK(turnInMesh(0, dir).IsNearlyEqualTo(Mesh::TransformDirNifToMesh(turn * dir)));
+		CHECK(turnInMesh(2, dir).IsNearlyEqualTo(Mesh::TransformDirNifToMesh(dir)));
+	}
+
+	// The blend is made a proper rotation again, halfway around
+	const Vector3 halfway = turnInMesh(1, Vector3(1.0f, 0.0f, 0.0f));
+	CHECK(halfway.IsNearlyEqualTo(Mesh::TransformDirNifToMesh(Vector3(1.0f, 1.0f, 0.0f) / std::sqrt(2.0f))));
+	for (int i = 0; i < m.nVerts; ++i) {
+		CHECK(m.poseRotations[i].w >= 0.0f);
+		CHECK(std::fabs(glm::length(m.poseRotations[i]) - 1.0f) < 0.0001f);
+	}
+
+	// Tangent space normals have no use for them, and neither do rotations for other vertices
+	m.SetPoseRotations(std::vector<Matrix3>(2));
+	CHECK(!m.poseRotations);
+
+	m.SetPoseRotations(rotations);
+	m.modelSpace = false;
+	m.SetPoseRotations(rotations);
+	CHECK(!m.poseRotations);
+}
+
+TEST_CASE("Mirroring a transform on X gives its left/right counterpart", "[anim][mirror]") {
+	MatTransform t;
+	t.translation = Vector3(1.0f, 2.0f, 3.0f);
+	t.rotation = RotVecToMat(Vector3(0.3f, -0.5f, 0.7f));
+	t.scale = 1.5f;
+
+	MatTransform m = MirrorTransformX(t);
+	CHECK(m.translation == Vector3(-1.0f, 2.0f, 3.0f));
+	CHECK(m.scale == 1.5f);
+	// Still a rotation, not a reflection
+	CHECK(std::fabs(m.rotation.Determinant() - 1.0f) < 1e-4f);
+	// Its Y and Z axes are the mirror images of the original's
+	Vector3 y = t.rotation * Vector3(0.0f, 1.0f, 0.0f);
+	Vector3 my = m.rotation * Vector3(0.0f, 1.0f, 0.0f);
+	CHECK(my.IsNearlyEqualTo(Vector3(-y.x, y.y, y.z)));
+	// Mirroring twice gives the original back
+	MatTransform twice = MirrorTransformX(m);
+	CHECK(twice.translation == t.translation);
+	CHECK(twice.rotation == t.rotation);
+
+	// Mirroring a parent and its child gives the mirrored child's global transform, so chains stay chains
+	MatTransform child;
+	child.translation = Vector3(-4.0f, 0.5f, 6.0f);
+	child.rotation = RotVecToMat(Vector3(-0.2f, 0.9f, 0.1f));
+	MatTransform mirroredGlobal = MirrorTransformX(t.ComposeTransforms(child));
+	MatTransform composedMirrors = MirrorTransformX(t).ComposeTransforms(MirrorTransformX(child));
+	CHECK(mirroredGlobal.IsNearlyEqualTo(composedMirrors));
+}
+
+TEST_CASE("Bones are sorted with parents before their children", "[anim][mirror]") {
+	AnimBone root, a, b, c, other;
+	a.parent = &root;
+	b.parent = &a;
+	c.parent = &b;
+	other.parent = &root;
+
+	std::vector<AnimBone*> sorted = SortBonesParentsFirst({&c, &a, &other, &b});
+	REQUIRE(sorted.size() == 4);
+	auto pos = [&](AnimBone* bone) { return std::find(sorted.begin(), sorted.end(), bone) - sorted.begin(); };
+	CHECK(pos(&a) < pos(&b));
+	CHECK(pos(&b) < pos(&c));
 }

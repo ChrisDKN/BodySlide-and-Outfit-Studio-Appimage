@@ -5,8 +5,9 @@ See the included LICENSE file
 
 #include "GLSurface.h"
 #include "GLOffscreenBuffer.h"
-#include "../utils/ConfigurationManager.h"
-#include "../utils/Log.h"
+#include "MeshBuffers.h"
+#include "utils/ConfigurationManager.h"
+#include "utils/Log.h"
 
 #include <wx/log.h>
 #include <wx/msgdlg.h>
@@ -18,8 +19,6 @@ See the included LICENSE file
 #include <set>
 
 using namespace nifly;
-
-extern ConfigurationManager Config;
 
 namespace {
 const IntersectResult* NearestVisibleFacet(const Mesh* mesh, const std::vector<IntersectResult>& results) {
@@ -60,21 +59,51 @@ const wxGLAttributes& GLSurface::GetGLAttribs() {
 				wxLogWarning("Invalid BSOS_MSAA value '%s'; expected 0, 2, 4, 8 or 16.", overrideValue);
 		}
 
+		// 10 bits per channel keeps smooth gradients like an HDRi sky from banding. The 16-bit float
+		// environment would otherwise be cut down to 8 bits in the very last step. It can be turned off
+		// for drivers whose 10-bit formats misbehave.
+		const bool tryTenBit = Config.GetBoolValue("Rendering/TenBitColor", true);
+
+		// Anti-aliasing is never given up for 10-bit color: each sample count tries both depths
+		// before the next lower count is tried.
+		const int sampleCounts[] = {16, 8, 4, 2, 0};
+
 		bool displaySupported = false;
-		for (int samples : {16, 8, 4, 2, 0}) {
+		for (const int samples : sampleCounts) {
 			if (samples > maxSamples)
 				continue;
-			attribs.Reset();
-			attribs.PlatformDefaults().DoubleBuffer().RGBA().Depth(24).SampleBuffers(samples ? 1 : 0);
-			if (samples)
-				attribs.Samplers(samples);
-			attribs.EndList();
-			displaySupported = wxGLCanvas::IsDisplaySupported(attribs);
-			if (displaySupported) {
-				wxLogMessage("OpenGL attributes selected: %d MSAA samples (requested maximum %ld).", samples, maxSamples);
-				break;
+			for (const bool tenBit : {true, false}) {
+				if (tenBit && !tryTenBit)
+					continue;
+
+				attribs.Reset();
+				attribs.PlatformDefaults().DoubleBuffer().RGBA();
+				if (tenBit)
+					attribs.MinRGBA(10, 10, 10, 2);
+
+				attribs.Depth(24).SampleBuffers(samples > 0 ? 1 : 0);
+				if (samples > 0)
+					attribs.Samplers(samples);
+
+				attribs.EndList();
+
+				const wxString description = wxString::Format("%s color and %s", tenBit ? "10-bit" : "8-bit", samples > 0 ? wxString::Format("%dx AA", samples) : wxString("no AA"));
+
+				displaySupported = wxGLCanvas::IsDisplaySupported(attribs);
+				if (displaySupported) {
+					wxLogMessage("OpenGL attributes with %s are supported.", description);
+					break;
+				}
+
+				// Most drivers offer no 10-bit formats at all, so that alone is nothing to warn about.
+				if (tenBit)
+					wxLogMessage("OpenGL attributes with %s not supported. Trying out different ones...", description);
+				else
+					wxLogWarning("OpenGL attributes with %s not supported. Trying out different ones...", description);
 			}
-			wxLogWarning("OpenGL attributes with %d MSAA samples not supported.", samples);
+
+			if (displaySupported)
+				break;
 		}
 
 		if (!displaySupported)
@@ -131,6 +160,19 @@ int GLSurface::Initialize(wxGLCanvas* can, wxGLContext* ctx) {
 	wxLogMessage("-> MSAA samples: %d", samples);
 
 	InitGLExtensions();
+
+	// What the window actually got, which can be less than what was asked for. This is how a
+	// 10-bit request that the driver or display turned down shows up.
+	if (glGetFramebufferAttachmentParameteriv) {
+		GLint red = 0, green = 0, blue = 0, alpha = 0;
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+		glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_BACK_LEFT, GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE, &red);
+		glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_BACK_LEFT, GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE, &green);
+		glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_BACK_LEFT, GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE, &blue);
+		glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_BACK_LEFT, GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE, &alpha);
+		wxLogMessage(wxString::Format("-> Color:    R%d G%d B%d A%d", red, green, blue, alpha));
+	}
+
 	return InitGLSettings();
 }
 
@@ -394,6 +436,35 @@ void GLSurface::ProjectPointToScreen(const Vector3& p, int& x, int& y) {
 	glm::vec3 res = glm::project(sp, matView, matProjection, vp);
 	x = std::round(res.x);
 	y = std::round(vpH - res.y);
+}
+
+bool GLSurface::ProjectPointToViewport(const Vector3& p, float& x, float& y, float* depth) const {
+	glm::vec4 clip = matProjection * matView * glm::vec4(p.x, p.y, p.z, 1.0f);
+	if (clip.w <= 1e-6f)
+		return false;
+
+	x = (clip.x / clip.w * 0.5f + 0.5f) * static_cast<float>(vpW);
+	y = (0.5f - clip.y / clip.w * 0.5f) * static_cast<float>(vpH);
+	if (depth)
+		*depth = clip.z / clip.w;
+	return true;
+}
+
+bool GLSurface::ProjectPointToImage(const Vector3& p, uint32_t width, uint32_t height, float& x, float& y) const {
+	if (width == 0 || height == 0)
+		return false;
+
+	glm::mat4x4 projection;
+	glm::mat4x4 view;
+	ComputeCameraMatrices(static_cast<float>(width) / static_cast<float>(height), projection, view);
+
+	glm::vec4 clip = projection * view * glm::vec4(p.x, p.y, p.z, 1.0f);
+	if (clip.w <= 1e-6f)
+		return false;
+
+	x = (clip.x / clip.w * 0.5f + 0.5f) * static_cast<float>(width);
+	y = (0.5f - clip.y / clip.w * 0.5f) * static_cast<float>(height);
+	return true;
 }
 
 void GLSurface::GetPickRay(int ScreenX, int ScreenY, Mesh* m, Vector3& dirVect, Vector3& outNearPos) {
@@ -802,11 +873,14 @@ void GLSurface::GetSize(uint32_t& w, uint32_t& h) {
 }
 
 void GLSurface::UpdateProjection() {
-	float aspect = (float)vpW / (float)vpH;
+	ComputeCameraMatrices((float)vpW / (float)vpH, matProjection, matView);
+}
+
+void GLSurface::ComputeCameraMatrices(float aspect, glm::mat4x4& outProjection, glm::mat4x4& outView) const {
 	if (perspective)
-		matProjection = glm::perspective(glm::radians(mFov), aspect, zNear, zFar);
+		outProjection = glm::perspective(glm::radians(mFov), aspect, zNear, zFar);
 	else
-		matProjection = glm::ortho((camPos.z + camOffset.z) / 2.0f * aspect,
+		outProjection = glm::ortho((camPos.z + camOffset.z) / 2.0f * aspect,
 								   (-camPos.z + camOffset.z) / 2.0f * aspect,
 								   (camPos.z + camOffset.z) / 2.0f,
 								   (-camPos.z + camOffset.z) / 2.0f,
@@ -814,12 +888,12 @@ void GLSurface::UpdateProjection() {
 								   zFar);
 
 	auto mat = glm::identity<glm::mat4x4>();
-	matView = glm::translate(mat, glm::vec3(camPos.x, camPos.y, camPos.z));
-	matView = glm::translate(matView, glm::vec3(camRotOffset.x, camRotOffset.y, camRotOffset.z));
-	matView = glm::rotate(matView, glm::radians(camRot.x), glm::vec3(1.0f, 0.0f, 0.0f));
-	matView = glm::rotate(matView, glm::radians(camRot.y), glm::vec3(0.0f, 1.0f, 0.0f));
-	matView = glm::translate(matView, -glm::vec3(camRotOffset.x, camRotOffset.y, camRotOffset.z));
-	matView = glm::translate(matView, glm::vec3(camOffset.x, camOffset.y, camOffset.z));
+	outView = glm::translate(mat, glm::vec3(camPos.x, camPos.y, camPos.z));
+	outView = glm::translate(outView, glm::vec3(camRotOffset.x, camRotOffset.y, camRotOffset.z));
+	outView = glm::rotate(outView, glm::radians(camRot.x), glm::vec3(1.0f, 0.0f, 0.0f));
+	outView = glm::rotate(outView, glm::radians(camRot.y), glm::vec3(0.0f, 1.0f, 0.0f));
+	outView = glm::translate(outView, -glm::vec3(camRotOffset.x, camRotOffset.y, camRotOffset.z));
+	outView = glm::translate(outView, glm::vec3(camOffset.x, camOffset.y, camOffset.z));
 }
 
 void GLSurface::RenderFullScreenQuad(GLMaterial* renderShader, unsigned int w, unsigned int h) {
@@ -1018,7 +1092,7 @@ void GLSurface::RenderScene() {
 void GLSurface::RenderMesh(Mesh* m) {
 	m->UpdateBuffers();
 
-	if (!m->genBuffers || !m->material)
+	if (!m->HasBuffers() || !m->material)
 		return;
 
 	GLShader& shader = m->material->GetShader();
@@ -1040,7 +1114,7 @@ void GLSurface::RenderMesh(Mesh* m) {
 		else
 			glDisable(GL_CULL_FACE);
 
-		glCullFace(m->cullMode);
+		glCullFace(m->cullMode == Mesh::CullMode::Front ? GL_FRONT : GL_BACK);
 	}
 
 	shader.SetAlphaProperties(m->alphaFlags, m->alphaThreshold / 255.0f, m->prop.alpha);
@@ -1056,8 +1130,8 @@ void GLSurface::RenderMesh(Mesh* m) {
 	shader.SetSoftlightEnabled(m->softlight);
 	shader.SetGlowmapEnabled(m->glowmap);
 	shader.SetGreyscaleColorEnabled(m->greyscaleColor);
-	shader.SetTintColorEnabled(m->HasTintColor());
-	shader.SetFaceTintEnabled(m->faceTint);
+	shader.SetTintColorEnabled(bTints && m->HasTintColor());
+	shader.SetFaceTintEnabled(bTints && m->faceTint);
 	shader.SetLightingEnabled(bLighting);
 	shader.SetWireframeEnabled(false);
 	shader.SetNormalMapEnabled(false);
@@ -1082,7 +1156,7 @@ void GLSurface::RenderMesh(Mesh* m) {
 	glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
 	glEnable(GL_DEPTH_TEST);
 
-	glBindVertexArray(m->vao);
+	glBindVertexArray(m->gpu->vao);
 
 	if (m->rendermode == Mesh::RenderMode::Normal || m->rendermode == Mesh::RenderMode::LitWire || m->rendermode == Mesh::RenderMode::UnlitSolid
 		|| m->rendermode == Mesh::RenderMode::LitSolid) {
@@ -1101,44 +1175,44 @@ void GLSurface::RenderMesh(Mesh* m) {
 		if (m->rendermode == Mesh::RenderMode::UnlitSolid)
 			shader.SetLightingEnabled(false);
 
-		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m->ibo);
+		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m->gpu->ibo);
 
-		glBindBuffer(GL_ARRAY_BUFFER, m->vbo[0]);
+		glBindBuffer(GL_ARRAY_BUFFER, m->gpu->vbo[0]);
 		glEnableVertexAttribArray(0);
 		glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, (GLvoid*)0); // Positions
 
 		if (m->norms) {
-			glBindBuffer(GL_ARRAY_BUFFER, m->vbo[1]);
+			glBindBuffer(GL_ARRAY_BUFFER, m->gpu->vbo[1]);
 			glEnableVertexAttribArray(1);
 			glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 0, (GLvoid*)0); // Normals
 		}
 
 		if (m->tangents) {
-			glBindBuffer(GL_ARRAY_BUFFER, m->vbo[2]);
+			glBindBuffer(GL_ARRAY_BUFFER, m->gpu->vbo[2]);
 			glEnableVertexAttribArray(2);
 			glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, 0, (GLvoid*)0); // Tangents
 		}
 
 		if (m->bitangents) {
-			glBindBuffer(GL_ARRAY_BUFFER, m->vbo[3]);
+			glBindBuffer(GL_ARRAY_BUFFER, m->gpu->vbo[3]);
 			glEnableVertexAttribArray(3);
 			glVertexAttribPointer(3, 3, GL_FLOAT, GL_FALSE, 0, (GLvoid*)0); // Bitangents
 		}
 
 		if (m->vcolors) {
-			glBindBuffer(GL_ARRAY_BUFFER, m->vbo[4]);
+			glBindBuffer(GL_ARRAY_BUFFER, m->gpu->vbo[4]);
 			glEnableVertexAttribArray(4);
 			glVertexAttribPointer(4, 3, GL_FLOAT, GL_FALSE, 0, (GLvoid*)0); // Colors
 		}
 
 		if (m->valpha) {
-			glBindBuffer(GL_ARRAY_BUFFER, m->vbo[5]);
+			glBindBuffer(GL_ARRAY_BUFFER, m->gpu->vbo[5]);
 			glEnableVertexAttribArray(5);
 			glVertexAttribPointer(5, 1, GL_FLOAT, GL_FALSE, 0, (GLvoid*)0); // Alpha
 		}
 
 		if (useTexture) {
-			glBindBuffer(GL_ARRAY_BUFFER, m->vbo[6]);
+			glBindBuffer(GL_ARRAY_BUFFER, m->gpu->vbo[6]);
 			glEnableVertexAttribArray(6);
 			glVertexAttribPointer(6, 2, GL_FLOAT, GL_FALSE, 0, (GLvoid*)0); // Texture Coordinates
 
@@ -1146,7 +1220,7 @@ void GLSurface::RenderMesh(Mesh* m) {
 				// Without its own buffer the second UV channel stands in as the first
 				shader.SetUniform("bUV2", m->texcoord2 ? 1 : 0);
 				if (m->texcoord2) {
-					glBindBuffer(GL_ARRAY_BUFFER, m->vbo[9]);
+					glBindBuffer(GL_ARRAY_BUFFER, m->gpu->vbo[9]);
 					glEnableVertexAttribArray(9);
 					glVertexAttribPointer(9, 2, GL_FLOAT, GL_FALSE, 0, (GLvoid*)0); // Second texture coordinates
 				}
@@ -1166,15 +1240,21 @@ void GLSurface::RenderMesh(Mesh* m) {
 		}
 
 		if (m->mask) {
-			glBindBuffer(GL_ARRAY_BUFFER, m->vbo[7]);
+			glBindBuffer(GL_ARRAY_BUFFER, m->gpu->vbo[7]);
 			glEnableVertexAttribArray(7);
 			glVertexAttribPointer(7, 1, GL_FLOAT, GL_FALSE, 0, (GLvoid*)0); // Mask
 		}
 
 		if (m->weight) {
-			glBindBuffer(GL_ARRAY_BUFFER, m->vbo[8]);
+			glBindBuffer(GL_ARRAY_BUFFER, m->gpu->vbo[8]);
 			glEnableVertexAttribArray(8);
 			glVertexAttribPointer(8, 1, GL_FLOAT, GL_FALSE, 0, (GLvoid*)0); // Weight
+		}
+
+		if (m->poseRotations) {
+			glBindBuffer(GL_ARRAY_BUFFER, m->gpu->vbo[10]);
+			glEnableVertexAttribArray(10);
+			glVertexAttribPointer(10, 4, GL_FLOAT, GL_FALSE, 0, (GLvoid*)0); // Pose rotations
 		}
 
 		GLuint subMeshesSize = 0;
@@ -1225,6 +1305,8 @@ void GLSurface::RenderMesh(Mesh* m) {
 			glDisableVertexAttribArray(9);
 		}
 
+		// Without its array the attribute is the identity rotation, (0, 0, 0, 1) being GL's default
+		glDisableVertexAttribArray(10);
 		glDisableVertexAttribArray(5);
 		glDisableVertexAttribArray(4);
 		glDisableVertexAttribArray(3);
@@ -1238,8 +1320,8 @@ void GLSurface::RenderMesh(Mesh* m) {
 		if (m->rendermode != Mesh::RenderMode::UnlitWireDepth)
 			glDisable(GL_DEPTH_TEST);
 
-		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m->ibo);
-		glBindBuffer(GL_ARRAY_BUFFER, m->vbo[0]);
+		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m->gpu->ibo);
+		glBindBuffer(GL_ARRAY_BUFFER, m->gpu->vbo[0]);
 		glEnableVertexAttribArray(0);
 		glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, (GLvoid*)0);
 
@@ -1264,7 +1346,7 @@ void GLSurface::RenderMesh(Mesh* m) {
 void GLSurface::RenderMeshAsPoints(Mesh* m) {
 	m->UpdateBuffers();
 
-	if (!m->genBuffers)
+	if (!m->HasBuffers())
 		return;
 
 	auto material = GetPointsMaterial();
@@ -1289,7 +1371,7 @@ void GLSurface::RenderMeshAsPoints(Mesh* m) {
 	glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
 	glEnable(GL_DEPTH_TEST);
 
-	glBindVertexArray(m->vao);
+	glBindVertexArray(m->gpu->vao);
 
 	if (m->rendermode == Mesh::RenderMode::Normal || m->rendermode == Mesh::RenderMode::LitWire || m->rendermode == Mesh::RenderMode::UnlitSolid
 		|| m->rendermode == Mesh::RenderMode::LitSolid) {
@@ -1304,44 +1386,44 @@ void GLSurface::RenderMeshAsPoints(Mesh* m) {
 			shader.SetPointSizeParams(pointSizeMin, pointSizeMax, pointSizeScale);
 			shader.SetViewportSize(static_cast<float>(vpW), static_cast<float>(vpH));
 
-			glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m->ibo);
+			glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m->gpu->ibo);
 
-			glBindBuffer(GL_ARRAY_BUFFER, m->vbo[0]);
+			glBindBuffer(GL_ARRAY_BUFFER, m->gpu->vbo[0]);
 			glEnableVertexAttribArray(0);
 			glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, (GLvoid*)0); // Positions
 
 			if (m->norms) {
-				glBindBuffer(GL_ARRAY_BUFFER, m->vbo[1]);
+				glBindBuffer(GL_ARRAY_BUFFER, m->gpu->vbo[1]);
 				glEnableVertexAttribArray(1);
 				glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 0, (GLvoid*)0); // Normals
 			}
 
 			if (m->tangents) {
-				glBindBuffer(GL_ARRAY_BUFFER, m->vbo[2]);
+				glBindBuffer(GL_ARRAY_BUFFER, m->gpu->vbo[2]);
 				glEnableVertexAttribArray(2);
 				glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, 0, (GLvoid*)0); // Tangents
 			}
 
 			if (m->bitangents) {
-				glBindBuffer(GL_ARRAY_BUFFER, m->vbo[3]);
+				glBindBuffer(GL_ARRAY_BUFFER, m->gpu->vbo[3]);
 				glEnableVertexAttribArray(3);
 				glVertexAttribPointer(3, 3, GL_FLOAT, GL_FALSE, 0, (GLvoid*)0); // Bitangents
 			}
 
 			if (m->vcolors) {
-				glBindBuffer(GL_ARRAY_BUFFER, m->vbo[4]);
+				glBindBuffer(GL_ARRAY_BUFFER, m->gpu->vbo[4]);
 				glEnableVertexAttribArray(4);
 				glVertexAttribPointer(4, 3, GL_FLOAT, GL_FALSE, 0, (GLvoid*)0); // Colors
 			}
 
 			if (m->valpha) {
-				glBindBuffer(GL_ARRAY_BUFFER, m->vbo[5]);
+				glBindBuffer(GL_ARRAY_BUFFER, m->gpu->vbo[5]);
 				glEnableVertexAttribArray(5);
 				glVertexAttribPointer(5, 1, GL_FLOAT, GL_FALSE, 0, (GLvoid*)0); // Alpha
 			}
 
 			if (bTextured && m->textured && m->texcoord) {
-				glBindBuffer(GL_ARRAY_BUFFER, m->vbo[6]);
+				glBindBuffer(GL_ARRAY_BUFFER, m->gpu->vbo[6]);
 				glEnableVertexAttribArray(6);
 				glVertexAttribPointer(6, 2, GL_FLOAT, GL_FALSE, 0, (GLvoid*)0); // Texture Coordinates
 
@@ -1349,13 +1431,13 @@ void GLSurface::RenderMeshAsPoints(Mesh* m) {
 			}
 
 			if (m->mask) {
-				glBindBuffer(GL_ARRAY_BUFFER, m->vbo[7]);
+				glBindBuffer(GL_ARRAY_BUFFER, m->gpu->vbo[7]);
 				glEnableVertexAttribArray(7);
 				glVertexAttribPointer(7, 1, GL_FLOAT, GL_FALSE, 0, (GLvoid*)0); // Mask
 			}
 
 			if (m->weight) {
-				glBindBuffer(GL_ARRAY_BUFFER, m->vbo[8]);
+				glBindBuffer(GL_ARRAY_BUFFER, m->gpu->vbo[8]);
 				glEnableVertexAttribArray(8);
 				glVertexAttribPointer(8, 1, GL_FLOAT, GL_FALSE, 0, (GLvoid*)0); // Weight
 			}
@@ -1384,7 +1466,7 @@ void GLSurface::RenderMeshAsPoints(Mesh* m) {
 		if (m->rendermode != Mesh::RenderMode::UnlitPointsDepth)
 			glDisable(GL_DEPTH_TEST);
 
-		glBindBuffer(GL_ARRAY_BUFFER, m->vbo[0]);
+		glBindBuffer(GL_ARRAY_BUFFER, m->gpu->vbo[0]);
 		glEnableVertexAttribArray(0);
 		glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, (GLvoid*)0);
 
@@ -2302,6 +2384,15 @@ Mesh::RenderMode GLSurface::SetMeshRenderMode(const std::string& name, Mesh::Ren
 	return r;
 }
 
+// Logs and shows the compile or link error of a material's shader, if there is one
+static void ReportShaderError(GLMaterial* mat) {
+	std::string shaderError;
+	if (mat && mat->GetShader().GetError(&shaderError)) {
+		wxLogError(wxString(shaderError));
+		wxMessageBox(shaderError, _("OpenGL Error"), wxICON_ERROR);
+	}
+}
+
 void GLSurface::AssignSFMaterial(Mesh* m,
 								 const SFLayeredMaterial& material,
 								 const std::string& vShaderFile,
@@ -2317,13 +2408,7 @@ void GLSurface::AssignSFMaterial(Mesh* m,
 											  fShaderFile,
 											  reloadTextures,
 											  loadedTextures);
-	if (mat) {
-		std::string shaderError;
-		if (mat->GetShader().GetError(&shaderError)) {
-			wxLogError(wxString(shaderError));
-			wxMessageBox(shaderError, _("OpenGL Error"), wxICON_ERROR);
-		}
-	}
+	ReportShaderError(mat);
 
 	auto renderData = std::make_shared<SFRenderData>(SFRenderData::Build(material, loadedTextures));
 
@@ -2361,13 +2446,7 @@ GLMaterial* GLSurface::AddMaterial(const std::vector<std::string>& textureFiles,
 		return nullptr;
 
 	GLMaterial* mat = resLoader.AddMaterial(textureFiles, vShaderFile, fShaderFile, reloadTextures, useDefaultTexture, isPBR);
-	if (mat) {
-		std::string shaderError;
-		if (mat->GetShader().GetError(&shaderError)) {
-			wxLogError(wxString(shaderError));
-			wxMessageBox(shaderError, _("OpenGL Error"), wxICON_ERROR);
-		}
-	}
+	ReportShaderError(mat);
 
 	return mat;
 }
@@ -2377,7 +2456,7 @@ bool GLSurface::SetHDRiBackground(const std::string& fileName) {
 		return false;
 
 	std::string error;
-	if (!hdri.Load(fileName.empty() ? fileName : Config["AppDir"] + "/res/hdri/" + fileName, error)) {
+	if (!hdri.Load(fileName.empty() ? fileName : Config["AppDir"] + "/res/hdri/" + fileName, error, largestAF)) {
 		wxLogError("Failed to load HDRi '%s': %s", fileName, error);
 
 		// A half-loaded environment would leave the cube map slots it stands in for pointing at
@@ -2396,11 +2475,7 @@ GLMaterial* GLSurface::GetPointsMaterial() {
 
 		pointsMat = new GLMaterial(Config["AppDir"] + "/res/shaders/points.vert", Config["AppDir"] + "/res/shaders/points.frag");
 
-		std::string shaderError;
-		if (pointsMat->GetShader().GetError(&shaderError)) {
-			wxLogError(wxString(shaderError));
-			wxMessageBox(shaderError, _("OpenGL Error"), wxICON_ERROR);
-		}
+		ReportShaderError(pointsMat);
 	}
 
 	return pointsMat;
@@ -2413,11 +2488,7 @@ GLMaterial* GLSurface::GetPrimitiveMaterial() {
 
 		primitiveMat = new GLMaterial(Config["AppDir"] + "/res/shaders/primitive.vert", Config["AppDir"] + "/res/shaders/primitive.frag");
 
-		std::string shaderError;
-		if (primitiveMat->GetShader().GetError(&shaderError)) {
-			wxLogError(wxString(shaderError));
-			wxMessageBox(shaderError, _("OpenGL Error"), wxICON_ERROR);
-		}
+		ReportShaderError(primitiveMat);
 	}
 
 	return primitiveMat;

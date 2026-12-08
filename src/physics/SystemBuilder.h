@@ -9,12 +9,12 @@ See the included LICENSE file
 
 #include "Controller.h"
 
-#include "hdt/hdtConeTwistConstraint.h"
-#include "hdt/hdtGeneric6DofConstraint.h"
-#include "hdt/hdtSkinnedMeshBody.h"
-#include "hdt/hdtSkinnedMeshBone.h"
-#include "hdt/hdtSkinnedMeshSystem.h"
-#include "hdt/hdtStiffSpringConstraint.h"
+#include "physics/hdt/hdtConeTwistConstraint.h"
+#include "physics/hdt/hdtGeneric6DofConstraint.h"
+#include "physics/hdt/hdtSkinnedMeshBody.h"
+#include "physics/hdt/hdtSkinnedMeshBone.h"
+#include "physics/hdt/hdtSkinnedMeshSystem.h"
+#include "physics/hdt/hdtStiffSpringConstraint.h"
 
 #include <memory>
 #include <string>
@@ -39,7 +39,7 @@ namespace Physics {
 class PreviewSystem;
 
 // Port of hdtSMP64's SkyrimBone: a physics bone bound to an AnimBone of the
-// application skeleton instead of a NiNode of the game scene graph.
+// skeleton of the AnimInfo instead of a NiNode of the game scene graph.
 class PreviewBone : public hdt::SkinnedMeshBone {
 public:
 	PreviewBone(const hdt::IDStr& name, AnimBone* animBone, PreviewSystem* system, btRigidBody::btRigidBodyConstructionInfo& ci);
